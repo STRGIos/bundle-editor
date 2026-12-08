@@ -53,11 +53,27 @@ python3 cli.py set     archivo.bundle salida.bundle -9165109095992080675 "meshDa
 
 | Variable | Para qué |
 |---|---|
-| `ACCESS_KEYS` | contraseñas separadas por coma. Si la pones, la web pide clave. Vacío = abierta. |
+| `ACCESS_KEYS` | contraseñas separadas por coma. Si la pones, la web pide clave al entrar. Vacío = abierta. |
+| `SECRET_KEY` | opcional. Semilla de la cookie de sesión. Si no la pones, se deriva de `ACCESS_KEYS`. |
 | `UNITYCN_KEY` | clave de 16 caracteres para bundles cifrados de verdad. |
 | `MAX_MB` | tamaño máximo de subida en MB (por defecto 300). |
 
 Con `render.yaml` incluido puedes desplegar directamente como Blueprint.
+
+### Poner la clave de acceso (candado)
+
+1. Render → tu servicio `bundle-studio` → pestaña **Environment**.
+2. **Add Environment Variable** → Key: `ACCESS_KEYS` · Value: tu clave (sin espacios).
+   - Varias claves: sepáralas con coma, `miaclave,otraclave`.
+   - Solo letras, números y guiones. Largo recomendado: 12+ caracteres.
+3. **Save Changes** → Render redespliega solo (1–2 min).
+4. Al terminar, entra a la URL: te saldrá la pantalla **Acceso privado**. Escribes la clave y entras.
+   La sesión queda guardada 30 días en ese navegador. Arriba a la derecha tienes **Salir 🔒**.
+
+- Para cambiarla: editas el valor de `ACCESS_KEYS` y guardas. Los navegadores con la clave vieja
+  guardada tendrán que volver a entrar (la cookie deja de valer automáticamente).
+- Para quitar el candado: borras la variable `ACCESS_KEYS` o la dejas vacía.
+- `cli.py` y `curl` siguen funcionando con la cabecera `X-Key: tuclave`.
 
 > Plan gratis = 512 MB de RAM. Sirve de sobra para bundles de avatares (decenas de KB).
 > Para bundles enormes (texturas/shaders de cientos de MB) hace falta más RAM: sube de plan
