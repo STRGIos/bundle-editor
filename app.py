@@ -635,13 +635,13 @@ def api_replicate():
         rules = json.loads(request.form.get("rules") or "[]")
     except Exception:
         return jsonify(error="Las reglas no son JSON válido"), 400
-    if not rules:
-        return jsonify(error="No hay cambios que aplicar (compara dos archivos antes)"), 400
     match = request.form.get("match") or "pid"
     try:
         borrar = json.loads(request.form.get("borrar") or "[]")
     except Exception:
         borrar = []
+    if not rules and not borrar:
+        return jsonify(error="No hay cambios que aplicar (compara dos archivos antes)"), 400
     job, d = new_job("rep")
     pt = os.path.join(d, "target.bin")
     ft.save(pt)
@@ -853,14 +853,20 @@ GUIA = [
         "Mira la lista de 'objetos que desaparecieron': si el mod BORRA un script o un objeto que tu "
         "build sí tiene, copiarlo tal cual hace que el juego pierda cosas y no arranque igual.",
         "Si el informe dice 'no hay diferencias', ese mod no cambia nada por dentro.",
+        "Al terminar la comparación, las reglas se guardan solas: ya están cargadas en la pestaña "
+        "'Editar valores' (y siguen ahí aunque cierres el navegador).",
     ]),
     ("4. Lleva esos cambios a otro archivo (lo mejor para cambiar de build)", [
-        "En la misma pestaña Comparar, abajo del todo: 'Aplicar estos cambios a otro bundle'.",
-        "Sube el archivo LIMPIO de tu build y pulsa aplicar: solo se escriben los campos de la "
-        "comparación, nada más (el archivo queda con su tamaño, su nombre y sin bandera).",
-        "Modo 'Path ID': mismo build (aunque sea de otra plataforma). Modo 'Nombre': otro build donde "
-        "los Path ID ya no coinciden.",
-        "Si en el informe salían objetos borrados y los quieres copiar también, marca la casilla.",
+        "Pestaña 'Editar valores': arriba te dice de qué comparación vienen y cuántas reglas hay.",
+        "La tabla trae cada campo con su valor 'a poner'. Puedes cambiar un número, desmarcar lo que "
+        "no quieras, o filtrar (por ejemplo 'head' o 'scale') y marcar solo esos.",
+        "Sube el archivo LIMPIO de tu build y pulsa 'Aplicar las marcadas': solo se escriben esos "
+        "campos, nada más (el archivo queda con su nombre, su tamaño y sin bandera).",
+        "Puedes elegir VARIOS archivos a la vez: se aplican las mismas reglas a todos.",
+        "Modo 'Path ID': mismo build (aunque sea de otra plataforma). Modo 'Por nombre': otro build "
+        "donde los Path ID ya no coinciden.",
+        "Si en la comparación salían objetos borrados y los quieres copiar también, marca la casilla.",
+        "También está en la pestaña Comparar, abajo: 'Aplicar estos cambios a otro bundle'.",
     ]),
     ("4. Convierte el mod a tu plataforma", [
         "Pestaña Convertir: arriba el MOD, abajo el ORIGINAL de tu build (el de tu móvil).",
@@ -962,6 +968,11 @@ def home():
     return Response(PAGE.replace("<!--SALIR-->", LINK_SALIR if KEYS else ""), mimetype="text/html")
 
 
+@app.get("/favicon.ico")
+def favicon():
+    return Response(b"", 204)
+
+
 PAGE = r"""<!doctype html>
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -996,6 +1007,12 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--ac);font-size:13px}
 .guia h3{font-size:14px;margin:14px 0 6px;color:var(--ac)}
 .guia li{margin:3px 0;font-size:13.5px;color:#cfd5e0}
 .hint{font-size:12.5px;color:var(--mut);margin-top:6px}
+.box{background:#0b0d11;border:1px solid var(--line);border-radius:9px;padding:10px;font-size:13px;color:#cfd5e0}
+.box b{color:var(--ac)}
+tr.off td{opacity:.4}
+td.val input{width:120px;padding:3px;font-size:12px}
+.tags{display:inline-block;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:var(--mut);margin-left:4px}
+.res{border:1px solid var(--line);border-radius:9px;padding:8px 10px;margin-top:8px;font-size:13px}
 </style></head><body>
 
 <!--SALIR--><h1>Bundle Studio</h1>
@@ -1079,12 +1096,50 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--ac);font-size:13px}
 
 <!-- EDITAR -->
 <section id="s-edit">
-  <h2>5 · Editar valores a mano</h2>
-  <label>Bundle</label><input type="file" id="ed-file">
-  <label>Reglas (JSON): [{"pid":"-9165…","path":"meshData.umaBones[8].scale.x","value":"1.5"}]</label>
-  <textarea id="ed-rules"></textarea>
-  <button class="act" id="ed-go">Aplicar y descargar</button>
+  <h2>5 · Editar valores · aplicar reglas</h2>
+  <p class="hint">Las reglas de la última comparación se cargan aquí solas: no hay que escribir nada a mano.
+  Cambia el valor que quieras, desmarca lo que no quieras aplicar y dale al botón.</p>
+
+  <div class="box" id="ed-estado"></div>
+
+  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+    <button class="gh" style="margin:0" onclick="edCargarUltima()">↺ Reglas de la última comparación</button>
+    <button class="gh" style="margin:0" onclick="document.getElementById('ed-json-file').click()">📂 Cargar un .json de reglas</button>
+    <button class="gh" style="margin:0" onclick="edVaciar()">✕ Vaciar</button>
+    <input type="file" id="ed-json-file" accept=".json,application/json" style="display:none">
+  </div>
+
+  <label>Bundle donde aplicar los cambios (tu archivo limpio)</label>
+  <input type="file" id="ed-file" multiple>
+  <p class="hint">Puedes elegir varios a la vez: se aplican las mismas reglas a todos y te los devuelve
+  uno por uno. El nombre de cada archivo no cambia.</p>
+
+  <label>Buscar los objetos por</label>
+  <select id="ed-match">
+    <option value="pid">Path ID igual (mismo build, aunque sea otra plataforma)</option>
+    <option value="name">Por nombre (otro build / otra versión, donde los Path ID cambian)</option>
+  </select>
+  <label><input type="checkbox" id="ed-del"> Borrar también los objetos que el mod quita (los de la lista de «borrados»)</label>
+  <label><input type="checkbox" id="ed-size"> Igualar el tamaño en bytes al archivo original</label>
+
+  <label>Filtrar reglas (ej.: bone_Head, scale, m_Name)</label>
+  <input type="text" id="ed-filter" placeholder="head">
+  <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+    <button class="gh" style="margin:0" onclick="edMarcar(1)">Marcar todas</button>
+    <button class="gh" style="margin:0" onclick="edMarcar(0)">Desmarcar todas</button>
+    <button class="gh" style="margin:0" onclick="edMarcar(1,true)">Marcar solo las filtradas</button>
+  </div>
+
+  <div id="ed-tabla"></div>
+  <button class="act" id="ed-go">Aplicar las marcadas a estos archivos</button>
   <div id="ed-out"></div>
+
+  <details style="margin-top:14px"><summary>Ver / pegar las reglas como JSON</summary>
+    <textarea id="ed-rules" placeholder='[{"pid":"-9165","path":"meshData.umaBones[8].scale.x","value":"1.5"}]'></textarea>
+    <button class="gh" onclick="edUsarJson()">Usar este JSON</button>
+    <p class="hint">Formato de cada regla: pid, name, type, path y value. El campo «type» solo se usa
+    cuando buscas por nombre.</p>
+  </details>
 </section>
 
 <!-- CLAVE -->
@@ -1111,12 +1166,14 @@ const acc = localStorage.getItem('bskey') || '';
 function headers(){ return acc ? {'X-Key': acc} : {}; }
 function hdrsForm(fd){ if(acc) fd.append('key', acc); return fd; }
 document.querySelectorAll('.tabs button').forEach(b=>{
-  b.onclick=()=>{
-    document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
-    document.querySelectorAll('section').forEach(x=>x.classList.remove('on'));
-    b.classList.add('on'); $('#s-'+b.dataset.t).classList.add('on');
-  };
+  b.onclick=()=>irTab(b.dataset.t);
 });
+function irTab(name){
+  document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on', x.dataset.t===name));
+  document.querySelectorAll('section').forEach(x=>x.classList.remove('on'));
+  const s=$('#s-'+name); if(s) s.classList.add('on');
+  window.scrollTo({top:0,behavior:'smooth'});
+}
 function fmt(k,v,cls){ return `<div><b>${k}</b></div><div class="${cls||''}">${v}</div>`; }
 function busy(btn,on,txt){ btn.disabled=on; if(on){btn.dataset.o=btn.textContent;btn.textContent=txt||'Trabajando…';} else btn.textContent=btn.dataset.o; }
 function saveBlob(resp, fallback){
@@ -1179,7 +1236,7 @@ async function fixNow(id){
 
 // ---------- comparar
 let lastCmp=null;
-const esc = s => String(s).replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
+const esc = s => String(s).replace(/[<>&"]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]));
 $('#cmp-go').onclick = async ()=>{
   const a=$('#cmp-a').files[0], b=$('#cmp-b').files[0];
   if(!a||!b) return alert('Elige los dos archivos');
@@ -1190,12 +1247,16 @@ $('#cmp-go').onclick = async ()=>{
     const j=await r.json();
     if(j.error){ $('#cmp-out').innerHTML=`<pre class="bad">${esc(j.error)}</pre>`; $('#cmp-rep').style.display='none'; return; }
     lastCmp=j;
+    edSetReglas(j);
     let h = `<div class="kv">
       ${fmt('Campos distintos', j.cambios.length)}
       ${fmt('Objetos tocados', j.objetos_cambiados.length)}
       ${fmt('Objetos borrados en el mod', j.borrados.length + (j.borrados.length? ' <span class="bad">(el mod los quita)</span>':''))}
       ${fmt('Objetos nuevos en el mod', j.agregados.length)}
       ${fmt('Cambios en el índice', (j.indice||[]).length)}</div>`;
+    h += `<div class="box">✅ ${(j.reglas||[]).length} regla(s) generadas y ya cargadas en
+      <b>Editar valores</b>: ahí puedes retocar los valores y aplicarlas a cualquier archivo sin
+      escribirlas a mano. <button class="gh" style="margin:6px 0 0" onclick="irTab('edit')">Ir a Editar valores →</button></div>`;
     h += `<button class="gh" onclick="dl('${j.id}','informe.txt')">Descargar informe .txt</button>`;
     h += `<button class="gh" onclick="dl('${j.id}','cambios.json')">Descargar .json</button>`;
     h += `<button class="gh" onclick="dl('${j.id}','reglas.json')">Descargar reglas .json</button>`;
@@ -1368,18 +1429,206 @@ async function saveBones(){
   } finally { busy(btn,false); }
 }
 
-// ---------- editar
-$('#ed-go').onclick = async ()=>{
-  const f=$('#ed-file').files[0]; if(!f) return alert('Elige un archivo');
-  let rules; try{ rules=JSON.parse($('#ed-rules').value||'[]'); }catch(e){ return alert('JSON inválido'); }
-  const fd=new FormData(); fd.append('file',f); fd.append('rules',JSON.stringify(rules));
-  const btn=$('#ed-go'); busy(btn,true,'Aplicando…');
+// ---------- editar valores con reglas de la comparación
+const LSK='bs_reglas_v1';
+let REGLAS={a:'',b:'',ts:0,reglas:[],borrados:[]};
+let ED_RES=[];
+
+function edPersistir(){
   try{
-    const r=await fetch('/api/patch',{method:'POST',body:hdrsForm(fd),headers:headers()});
-    if(!r.ok){ const j=await r.json(); $('#ed-out').innerHTML=`<pre class="bad">${(j.log||[j.error]).join('\n')}</pre>`; return; }
-    const o=await saveBlob(r,'editado.bin');
-    $('#ed-out').innerHTML='<pre class="ok">'+o.log.join('\n')+'</pre>';
-  }catch(e){ $('#ed-out').innerHTML='<pre class="bad">'+e+'</pre>'; }
+    const s=JSON.stringify(REGLAS);
+    if(s.length<4000000) localStorage.setItem(LSK,s);
+  }catch(e){}
+}
+function edRestaurar(){
+  try{
+    const s=localStorage.getItem(LSK); if(!s) return;
+    const o=JSON.parse(s);
+    if(o && Array.isArray(o.reglas)) REGLAS=o;
+  }catch(e){}
+}
+function edFecha(ts){
+  if(!ts) return '';
+  try{ return new Date(ts).toLocaleString(); }catch(e){ return ''; }
+}
+function edEstado(){
+  const n=REGLAS.reglas.length;
+  if(!n) return '<b>Sin reglas cargadas.</b> Ve a «Comparar», compara el original con el mod ' +
+    'y las reglas aparecen aquí solas, listas para retocar y aplicar.';
+  const on=REGLAS.reglas.filter(r=>r.on!==false).length;
+  return `<b>${n} regla(s)</b> de la comparación ${esc(REGLAS.a||'?')} → ${esc(REGLAS.b||'?')}`
+    + (REGLAS.ts? ` <span class="tags">${edFecha(REGLAS.ts)}</span>`:'')
+    + ` · marcadas ${on}/${n}`
+    + (REGLAS.borrados.length? ` · ${REGLAS.borrados.length} borrado(s)`:'');
+}
+function edSetReglas(j){
+  if(!j || !j.reglas) return;
+  REGLAS={
+    a:(j.a&&j.a.nombre)||'', b:(j.b&&j.b.nombre)||'', ts:Date.now(),
+    reglas:j.reglas.map(r=>({pid:r.pid, name:r.name, type:r.type, path:r.path,
+                             a:r.a, value:r.value, on:true})),
+    borrados:(j.borrados||[]).map(b=>({pid:b.pid, name:b.name, type:b.type, on:true}))
+  };
+  edPersistir(); edPintar();
+}
+function edPintar(){
+  $('#ed-estado').innerHTML=edEstado();
+  if(!REGLAS.reglas.length){ $('#ed-tabla').innerHTML=''; }
+  else{
+    let h='<table class="reglas"><tr><th></th><th>Path ID</th><th>Objeto</th>' +
+          '<th>Campo</th><th>Antes</th><th>Valor a poner</th></tr>';
+    REGLAS.reglas.forEach((r,i)=>{
+      h+=`<tr data-i="${i}" class="${r.on===false?'off':''}">
+        <td><input type="checkbox" class="ed-on" ${r.on===false?'':'checked'}></td>
+        <td>${esc(r.pid||'')}</td>
+        <td>${esc(r.name||'')}${r.type?`<span class="tags">${esc(r.type)}</span>`:''}</td>
+        <td>${esc(r.path||'')}</td>
+        <td>${esc(r.a===undefined||r.a===null?'':r.a)}</td>
+        <td class="val"><input class="ed-val" value="${esc(r.value===undefined||r.value===null?'':r.value)}"></td>
+      </tr>`;
+    });
+    h+='</table>';
+    $('#ed-tabla').innerHTML=h;
+  }
+  const ta=$('#ed-rules');
+  if(ta && document.activeElement!==ta){
+    ta.value=JSON.stringify(REGLAS.reglas.map(r=>({pid:r.pid,name:r.name,type:r.type,
+                                                   path:r.path,value:r.value})),null,1);
+  }
+  edFiltrar();
+}
+function edFiltrar(){
+  const q=($('#ed-filter').value||'').trim().toLowerCase();
+  document.querySelectorAll('#ed-tabla tr[data-i]').forEach(tr=>{
+    const r=REGLAS.reglas[+tr.dataset.i]||{};
+    const txt=((r.path||'')+' '+(r.name||'')+' '+(r.pid||'')+' '+(r.type||'')).toLowerCase();
+    tr.style.display=(!q||txt.includes(q))?'':'none';
+  });
+}
+$('#ed-filter').oninput=edFiltrar;
+function edTocar(e){
+  const tr=e.target.closest('tr[data-i]'); if(!tr) return;
+  const i=+tr.dataset.i, r=REGLAS.reglas[i]; if(!r) return;
+  if(e.target.classList.contains('ed-val')){ r.value=e.target.value; return; }
+  if(e.target.classList.contains('ed-on')){
+    r.on=e.target.checked;
+    tr.classList.toggle('off', !e.target.checked);
+    $('#ed-estado').innerHTML=edEstado();
+  }
+}
+$('#ed-tabla').addEventListener('input',edTocar);
+$('#ed-tabla').addEventListener('change',edTocar);
+function edMarcar(v, soloFiltradas){
+  document.querySelectorAll('#ed-tabla tr[data-i]').forEach(tr=>{
+    if(soloFiltradas && tr.style.display==='none') return;
+    REGLAS.reglas[+tr.dataset.i].on=!!v;
+    const cb=tr.querySelector('.ed-on'); if(cb) cb.checked=!!v;
+    tr.classList.toggle('off', !v);
+  });
+  $('#ed-estado').innerHTML=edEstado(); edPersistir();
+}
+function edVaciar(){
+  REGLAS={a:'',b:'',ts:0,reglas:[],borrados:[]};
+  edPersistir(); edPintar(); $('#ed-out').innerHTML='';
+}
+function edCargarUltima(){
+  if(lastCmp){ edSetReglas(lastCmp); irTab('edit'); }
+  else if(REGLAS.reglas.length){ irTab('edit'); alert('Estas son las últimas reglas guardadas en este navegador. Para generar otras, compara dos archivos.'); }
+  else alert('Todavía no has comparado nada. Ve a «Comparar», sube el original y el mod.');
+}
+$('#ed-json-file').onchange = async ()=>{
+  const f=$('#ed-json-file').files[0]; if(!f) return;
+  try{
+    const txt=await f.text();
+    let j=JSON.parse(txt);
+    if(!Array.isArray(j)) j=j.reglas||j.cambios||[];
+    if(!Array.isArray(j) || !j.length) throw new Error('el archivo no trae reglas');
+    REGLAS={a:REGLAS.a, b:f.name, ts:Date.now(),
+            reglas:j.map(r=>({pid:r.pid, name:r.name, type:r.type, path:r.path,
+                              a:r.a, value:(r.value!==undefined?r.value:r.b), on:true})),
+            borrados:REGLAS.borrados};
+    edPersistir(); edPintar(); irTab('edit');
+  }catch(e){ alert('No pude leer esas reglas: '+e.message); }
+  finally{ $('#ed-json-file').value=''; }
+};
+function edUsarJson(){
+  try{
+    const j=JSON.parse($('#ed-rules').value||'[]');
+    if(!Array.isArray(j)) throw new Error('tiene que ser una lista [ ... ]');
+    REGLAS={a:REGLAS.a, b:REGLAS.b, ts:REGLAS.ts,
+            reglas:j.map(r=>({pid:r.pid, name:r.name, type:r.type, path:r.path,
+                              a:r.a, value:(r.value!==undefined?r.value:r.b), on:true})),
+            borrados:REGLAS.borrados};
+    edPersistir(); edPintar();
+    alert('Cargadas '+REGLAS.reglas.length+' regla(s) desde el JSON.');
+  }catch(e){ alert('JSON inválido: '+e.message); }
+}
+function edResultado(){
+  let h='';
+  ED_RES.forEach((it,k)=>{
+    const j=it.j;
+    if(j.error){
+      h+=`<div class="res"><b class="bad">${esc(it.file)}</b>
+        <pre class="bad">${esc(j.error)}${(j.log&&j.log.length)?'\n'+esc(j.log.join('\n')):''}</pre></div>`;
+      return;
+    }
+    h+=`<div class="res"><b class="ok">${esc(it.file)}</b> → <b>${esc(j.nombre)}</b> · ${j.size} bytes
+      <button class="gh" style="margin:6px 0 0" onclick="edBajar(${k})">⬇ Descargar</button>
+      <button class="gh" onclick="window.open('${j.informe_url}','_blank')">Ver informe</button>`;
+    if(j.cambios && j.cambios.length){
+      h+=`<details><summary>${j.cambios.length} cambio(s) aplicados</summary>
+        <table><tr><th>Path ID</th><th>Campo</th><th>Antes</th><th>Después</th></tr>`;
+      j.cambios.forEach(c=>h+=`<tr><td>${esc(c.pid)}</td><td>${esc(c.path)}</td>
+        <td>${esc(c.a)}</td><td>${esc(c.b)}</td></tr>`);
+      h+='</table></details>';
+    }
+    h+=`<details><summary>Diario (${j.log.length} líneas)</summary>
+      <pre>${esc(j.log.join('\n'))}</pre></details></div>`;
+  });
+  $('#ed-out').innerHTML=h;
+}
+async function edBajar(k){
+  const it=ED_RES[k]; if(!it||it.j.error) return;
+  try{
+    const r=await fetch(it.j.descarga+'?x='+Date.now(),{headers:headers()});
+    if(!r.ok){ alert('el archivo ya no está disponible, vuelve a aplicar'); return; }
+    const o=await saveBlob(r,it.j.nombre);
+    alert('Descargado: '+o.name+' ('+o.size+' bytes)');
+  }catch(e){ alert('fallo al descargar: '+e); }
+}
+$('#ed-go').onclick = async ()=>{
+  const files=Array.from($('#ed-file').files||[]);
+  if(!files.length) return alert('Elige el archivo (o archivos) donde aplicar los cambios');
+  const rules=REGLAS.reglas.filter(r=>r.on!==false)
+    .map(r=>({pid:r.pid, name:r.name, type:r.type, path:r.path, value:r.value}));
+  const borrar=($('#ed-del').checked? REGLAS.borrados.filter(b=>b.on!==false).map(b=>b.pid):[]);
+  if(!rules.length && !borrar.length)
+    return alert('No hay reglas marcadas. Compara dos archivos en «Comparar» y vuelven aquí solas.');
+  const btn=$('#ed-go'); busy(btn,true,'Aplicando…');
+  ED_RES=[];
+  $('#ed-out').innerHTML='<pre>Trabajando…</pre>';
+  try{
+    for(const f of files){
+      const fd=new FormData();
+      fd.append('target',f);
+      fd.append('rules',JSON.stringify(rules));
+      fd.append('match',$('#ed-match').value);
+      fd.append('deletes',borrar.length?'1':'0');
+      fd.append('borrar',JSON.stringify(borrar));
+      fd.append('size',$('#ed-size').checked?'1':'0');
+      const r=await fetch('/api/replicate',{method:'POST',body:hdrsForm(fd),headers:headers()});
+      let j;
+      try{ j=await r.json(); }catch(e){ j={error:'respuesta inesperada del servidor'}; }
+      ED_RES.push({file:f.name, j});
+    }
+    edResultado();
+    if(ED_RES.length===1 && !ED_RES[0].j.error){
+      const j=ED_RES[0].j;
+      const rr=await fetch(j.descarga+'?x='+Date.now(),{headers:headers()});
+      if(rr.ok) await saveBlob(rr,j.nombre);
+      else alert('Se aplicó, pero la descarga falló: usa el botón «Descargar».');
+    }
+  }catch(e){ $('#ed-out').innerHTML='<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
 };
 
@@ -1405,6 +1654,10 @@ $('#key-find').onclick = async ()=>{
   }catch(e){ $('#key-out').innerHTML='<pre class="bad">'+e+'</pre>'; }
   finally{ busy(btn,false); }
 };
+
+// ---------- arranque
+edRestaurar();
+edPintar();
 
 // ---------- guía
 fetch('/api/guide').then(r=>r.json()).then(j=>{
