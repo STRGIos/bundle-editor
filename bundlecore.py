@@ -11,6 +11,7 @@ import json
 import os
 import re
 import struct
+import tempfile
 
 import UnityPy
 
@@ -105,56 +106,163 @@ class Opened:
         self.name = name
 
 
+def diagnostico(raw: bytes) -> dict:
+    """Qué le pasa al archivo por fuera: tamaño declarado, bytes de más o de menos."""
+    h = read_header(raw)
+    if not h:
+        return {"ok": False, "mensaje": "No empieza por 'UnityFS': no es un bundle UnityFS."}
+    real, decl = len(raw), h["size"]
+    sobran = max(0, real - decl)
+    faltan = max(0, decl - real)
+    avisos = []
+    if sobran:
+        avisos.append(f"El archivo pesa {real} bytes pero su cabecera dice {decl}: "
+                      f"le sobran {sobran} bytes al final. Muchos programas (y ExaGear) "
+                      f"fallan con eso; con recortarlo basta.")
+    if faltan:
+        avisos.append(f"El archivo está cortado: pesa {real} y la cabecera dice {decl} "
+                      f"(faltan {faltan} bytes).")
+    if h["flags"] & UNITYCN_FLAG:
+        avisos.append(f"Trae activada la bandera de cifrado (flags 0x{h['flags']:X}). "
+                      f"Si el contenido está en claro, el juego intenta descifrarlo, "
+                      f"falla y descarta el bundle sin avisar: el mod 'no hace nada'.")
+    return {"ok": True, "declarado": decl, "real": real, "sobran": sobran, "faltan": faltan,
+            "flags": h["flags"], "bandera_cifrado": bool(h["flags"] & UNITYCN_FLAG),
+            "avisos": avisos}
+
+
+def _tmp_with(data: bytes):
+    fd, p = tempfile.mkstemp(suffix=".bundle")
+    os.close(fd)
+    with open(p, "wb") as fh:
+        fh.write(data)
+    return p
+
+
+def _try_load(data: bytes):
+    """Devuelve (env, n_objetos, error_legible)."""
+    p = _tmp_with(data)
+    try:
+        with silencio():
+            env = UnityPy.load(p)
+        n = len(list(env.objects))
+        return env, n, ""
+    except Exception as e:
+        txt = str(e).strip().splitlines()[0][:220]
+        return None, 0, txt
+    finally:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
 def open_bundle(path: str, key: str = "", name: str = "") -> Opened:
     raw = open(path, "rb").read()
     h = read_header(raw)
     if not h:
         raise ValueError("No es un UnityFS (falta la firma 'UnityFS' al principio).")
+    d = diagnostico(raw)
     info = {
         "unity_version": h["unity_version"], "unity_revision": h["unity_revision"],
         "format": h["version"], "flags": h["flags"], "flags_out": h["flags"],
         "size": len(raw), "fake_flag": False, "encrypted": False,
         "header_size": h["header_end"], "note": "",
-        "extra_bytes": max(0, len(raw) - h["size"]) if 0 < h["size"] < len(raw) else 0,
+        "extra_bytes": d["sobran"], "declarado": d["declarado"], "faltan": d["faltan"],
+        "reparado": False, "reparacion": "", "reparaciones": [], "diag": d,
     }
 
-    with silencio():
-        try:
-            return Opened(UnityPy.load(path), info, path, name)
-        except Exception:
-            pass
-
+    variantes = [("tal cual", raw, False)]
+    if d["sobran"]:
+        variantes.append(
+            (f"recortado al tamaño declarado (quita {d['sobran']} bytes sobrantes del final)",
+             raw[:h["size"]], True))
     if h["flags"] & UNITYCN_FLAG:
-        tmp = path + ".noflag"
-        with open(tmp, "wb") as fh:
-            fh.write(set_flags(raw, h, h["flags"] & ~UNITYCN_FLAG))
-        try:
-            with silencio():
-                env = UnityPy.load(tmp)
+        for lbl, dt, rep in list(variantes):
+            hh = read_header(dt)
+            variantes.append((lbl + " + bandera de cifrado quitada",
+                              set_flags(dt, hh, hh["flags"] & ~UNITYCN_FLAG), True))
+
+    vacio = None
+    for lbl, dt, es_rep in variantes:
+        env, n, err = _try_load(dt)
+        info["reparaciones"].append({"intento": lbl, "ok": env is not None,
+                                     "objetos": n, "error": err})
+        if env is None:
+            continue
+        if n == 0:
+            if vacio is None:
+                vacio = (env, lbl, es_rep)
+            continue
+        if es_rep:
+            info["reparado"] = True
+            info["reparacion"] = lbl
+            info["note"] = f"Archivo reparado: {lbl}."
+        if "bandera" in lbl:
             info["fake_flag"] = True
             info["flags_out"] = h["flags"] & ~UNITYCN_FLAG
             info["note"] = (f"Traía la bandera de cifrado puesta sin estarlo "
                             f"(0x{h['flags']:X} → 0x{info['flags_out']:X}).")
-            return Opened(env, info, path, name)
-        except Exception:
-            pass
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
+        return Opened(env, info, path, name)
 
     if key:
+        UnityPy.set_assetbundle_decrypt_key(key)
         try:
-            with silencio():
-                UnityPy.set_assetbundle_decrypt_key(key)
-                env = UnityPy.load(path)
-            info["encrypted"] = True
-            info["note"] = "Cifrado UnityCN de verdad, abierto con la clave."
-            return Opened(env, info, path, name)
-        except Exception as e:
-            raise ValueError("La clave no abre este archivo: " + str(e)[-180:])
+            for lbl, dt, _ in variantes:
+                env, n, err = _try_load(dt)
+                info["reparaciones"].append({"intento": "con la clave · " + lbl,
+                                             "ok": env is not None, "objetos": n, "error": err})
+                if env is not None and n > 0:
+                    info["encrypted"] = True
+                    info["note"] = "Cifrado UnityCN de verdad, abierto con la clave."
+                    return Opened(env, info, path, name)
+        finally:
+            UnityPy.set_assetbundle_decrypt_key("")
+        raise ValueError("La clave no abre este archivo. Revisa que sea la de 16 caracteres "
+                         "de tu build (no la de acceso a la web).")
 
-    raise ValueError("Este bundle está cifrado de verdad (UnityCN) y falta la clave. "
-                     "Configúrala en la pestaña Clave (o sácala del global-metadata.dat).")
+    if vacio is not None:
+        env, lbl, es_rep = vacio
+        info["note"] = ("El archivo abre pero está VACÍO por dentro (0 objetos): "
+                        "no sirve como mod, no cambia nada en el juego.")
+        if es_rep:
+            info["reparado"] = True
+            info["reparacion"] = lbl
+        return Opened(env, info, path, name)
+
+    probados = "; ".join(x["intento"] for x in info["reparaciones"])
+    ultimo = info["reparaciones"][-1]["error"] if info["reparaciones"] else ""
+    raise ValueError("No pude abrir este bundle. Probé: " + probados + ". Último error: " +
+                     ultimo + " · Puede estar cifrado de verdad (necesita la clave UnityCN "
+                     "del juego) o estar dañado/cortado.")
+
+
+def reparar_bytes(raw: bytes):
+    """Arregla solo lo de fuera (tamaño y bandera falsa) sin reempaquetar nada."""
+    h = read_header(raw)
+    if not h:
+        raise ValueError("No es un UnityFS.")
+    log = []
+    data = raw
+    if 0 < h["size"] < len(raw):
+        log.append(f"recortados {len(raw) - h['size']} bytes sobrantes del final")
+        data = raw[:h["size"]]
+        h = read_header(data)
+    if h["flags"] & UNITYCN_FLAG:
+        cand = set_flags(data, h, h["flags"] & ~UNITYCN_FLAG)
+        env, n, _ = _try_load(cand)
+        if env is not None and n > 0:
+            log.append(f"bandera de cifrado quitada (0x{h['flags']:X} → 0x{h['flags'] & ~UNITYCN_FLAG:X})")
+            data = cand
+            h = read_header(data)
+        else:
+            log.append("la bandera de cifrado parece de verdad: no se toca")
+    data = fix_size(data)
+    env, n, err = _try_load(data)
+    if env is None or n == 0:
+        raise ValueError("aun así no abre" + (f": {err}" if err else " (0 objetos)"))
+    log.append(f"comprobado: abre y tiene {n} objetos")
+    return data, log, n
 
 
 def brute_force_key(meta_path: str, key_sig: bytes, data_sig: bytes):
@@ -289,34 +397,183 @@ def coerce(old, raw):
     raise ValueError(f"tipo no soportado ({type(old).__name__})")
 
 
-def apply_rules(env, rules, log=None):
+CLAVES_RESUMEN = ("m_Name", "m_Script", "m_GameObject", "m_Container", "m_PreloadTable",
+                  "m_Assets", "m_ClassName", "m_ClassName", "m_AssetBundleName")
+TIPOS_SCRIPT = ("MonoScript", "MonoBehaviour")
+
+
+def resumen_objeto(o, tt):
+    """Foto corta de un objeto, para poder decir qué era algo que desapareció."""
+    d = {"pid": str(o.path_id), "type": o.type.name, "name": obj_name(o, tt),
+         "campos": []}
+    try:
+        f = flat(tt, max_list=40)
+    except Exception:
+        f = {}
+    for p, v in f.items():
+        if len(d["campos"]) >= 8:
+            break
+        if any(k in p for k in CLAVES_RESUMEN):
+            d["campos"].append({"path": p, "value": short(v, 140)})
+    d["es_script"] = o.type.name in TIPOS_SCRIPT
+    return d
+
+
+def _categoria(path):
+    if any(k in path for k in ("m_Container", "m_PreloadTable", "m_Assets")):
+        return "indice"
+    if "m_Name" in path:
+        return "nombre"
+    return "campo"
+
+
+def compare_envs(env_a, env_b):
+    """Diferencias completas: campos cambiados, objetos borrados y objetos nuevos."""
+    A = {str(o.path_id): (o, tt) for o, tt in iter_objects(env_a) if tt is not None}
+    B = {str(o.path_id): (o, tt) for o, tt in iter_objects(env_b) if tt is not None}
+    cambios = []
+    for pid in sorted(set(A) & set(B), key=str):
+        oa_, ta = A[pid]
+        tb = B[pid][1]
+        nm = ta.get("m_Name") or obj_name(oa_, ta)
+        for ch in deep_diff(ta, tb):
+            cambios.append({"pid": pid, "name": nm, "type": oa_.type.name,
+                            "path": ch["path"], "a": ch["a"], "b": ch["b"],
+                            "categoria": _categoria(ch["path"])})
+    borrados = [resumen_objeto(*A[p]) for p in sorted(set(A) - set(B), key=str)]
+    agregados = [resumen_objeto(*B[p]) for p in sorted(set(B) - set(A), key=str)]
+    indice = [c for c in cambios if c["categoria"] == "indice"]
+    return {"cambios": cambios, "borrados": borrados, "agregados": agregados,
+            "indice": indice, "objetos_cambiados": sorted({c["pid"] for c in cambios}, key=str),
+            "solo_original": borrados, "solo_mod": agregados,
+            "objetos_a": len(A), "objetos_b": len(B)}
+
+
+def apply_rules(env, rules, log=None, match="pid"):
+    """Aplica reglas. Cada regla: {pid|name, path, value}; match='pid'|'name'."""
     log = [] if log is None else log
     cache = {str(o.path_id): (o, tt) for o, tt in iter_objects(env) if tt is not None}
+    por_nombre = {}
+    for pid, (o, tt) in cache.items():
+        nm = str(tt.get("m_Name") or "").strip()
+        if nm:
+            por_nombre.setdefault(nm.lower(), []).append(pid)
     ok = 0
     for r in rules:
         pid = str(r.get("pid", ""))
         path = (r.get("path") or "").strip()
-        if pid not in cache:
-            log.append(f"✗ Path ID {pid}: no existe en este archivo")
+        modo = r.get("match") or match
+        objetivo = pid if pid in cache else None
+        if objetivo is None or modo == "name":
+            nm = str(r.get("name") or "").lower()
+            cands = por_nombre.get(nm, []) if nm else []
+            if r.get("type"):
+                cands = [p for p in cands
+                         if cache[p][0].type.name.lower() == str(r["type"]).lower()]
+            if cands:
+                objetivo = cands[0]
+                if len(cands) > 1:
+                    log.append(f"· '{r.get('name')}' aparece {len(cands)} veces: "
+                               f"uso el Path ID {objetivo}")
+        if objetivo is None:
+            log.append(f"✗ no encuentro el objeto {r.get('name') or ('Path ID ' + pid)}")
             continue
-        o, tt = cache[pid]
+        o, tt = cache[objetivo]
         try:
             old = get_by_path(tt, path)
             new = coerce(old, r.get("value"))
             set_by_path(tt, path, new)
             with silencio():
                 o.save_typetree(tt)
-            cache[pid] = (o, tt)
+            cache[objetivo] = (o, tt)
             ok += 1
-            log.append(f"✓ {pid} · {path}: {old} → {new}")
+            log.append(f"✓ {objetivo} · {path}: {old} → {new}")
         except Exception as e:
-            log.append(f"✗ {pid} · {path}: {e}")
+            log.append(f"✗ {objetivo} · {path}: {e}")
     return ok, log
+
+
+def _serialized_files(env):
+    out, seen = [], set()
+    for f in env.files.values():
+        subs = getattr(f, "files", None)
+        if isinstance(subs, dict):
+            for sf in subs.values():
+                objs = getattr(sf, "objects", None)
+                if isinstance(objs, dict) and id(sf) not in seen:
+                    seen.add(id(sf))
+                    out.append(sf)
+        objs = getattr(f, "objects", None)
+        if isinstance(objs, dict) and id(f) not in seen:
+            seen.add(id(f))
+            out.append(f)
+    return out
+
+
+def delete_objects(env, pids, log=None):
+    """Borra objetos por Path ID y limpia las referencias del índice del bundle."""
+    log = [] if log is None else log
+    pids = {str(p) for p in pids}
+    n = 0
+    for sf in _serialized_files(env):
+        for pid in list(sf.objects):
+            if str(pid) in pids:
+                del sf.objects[pid]
+                n += 1
+    log.append(f"borrados {n} objeto(s)")
+    if not n:
+        return 0, log
+    for o, tt in list(iter_objects(env)):
+        if not isinstance(tt, dict):
+            continue
+        tocado = False
+        for key in ("m_Container", "m_PreloadTable", "m_Assets"):
+            cont = tt.get(key)
+            if not isinstance(cont, list):
+                continue
+            nuevos = []
+            for e in cont:
+                asset = e.get("asset") if isinstance(e, dict) else None
+                ref = str(asset.get("m_PathID", "")) if isinstance(asset, dict) else ""
+                if ref and ref in pids:
+                    tocado = True
+                    continue
+                nuevos.append(e)
+            if len(nuevos) != len(cont):
+                tt[key] = nuevos
+        if tocado:
+            try:
+                with silencio():
+                    o.save_typetree(tt)
+                log.append(f"índice de {tt.get('m_Name') or o.path_id}: "
+                           f"referencias a lo borrado quitadas")
+            except Exception as e:
+                log.append(f"✗ no pude limpiar el índice de {o.path_id}: {e}")
+    return n, log
 
 
 # --------------------------------------------------------------------------
 # huesos (hitbox)
 # --------------------------------------------------------------------------
+def _marca_hitbox(nombre: str) -> str:
+    n = (nombre or "").lower()
+    if "head" in n:
+        return "cabeza"
+    if "neck" in n:
+        return "cuello"
+    if "spine" in n:
+        return "columna"
+    if "hip" in n or "pelvis" in n:
+        return "cadera"
+    if "hand" in n or "wrist" in n:
+        return "mano"
+    if "foot" in n or "ankle" in n:
+        return "pie"
+    if "weapon" in n:
+        return "arma"
+    return ""
+
+
 def bone_list(env):
     out = []
     for o, tt in iter_objects(env):
@@ -328,16 +585,19 @@ def bone_list(env):
             for i, b in enumerate(md["umaBones"]):
                 if not isinstance(b, dict):
                     continue
+                nombre = b.get("name", "")
                 bones.append({
                     "i": i,
-                    "name": b.get("name", ""),
+                    "name": nombre,
                     "parent": b.get("parent", 0),
                     "pos": [round(float(b.get("position", {}).get(k, 0)), 5) for k in "xyz"],
                     "rot": [round(float(b.get("rotation", {}).get(k, 0)), 5) for k in "xyzw"],
                     "scale": [round(float(b.get("scale", {}).get(k, 0)), 5) for k in "xyz"],
+                    "zona": _marca_hitbox(nombre),
                 })
             out.append({"pid": str(o.path_id), "name": tt.get("m_Name", ""),
-                        "mesh": tt.get("meshName", ""), "bones": bones})
+                        "mesh": tt.get("meshName", ""), "bones": bones,
+                        "con_huesos": len(bones)})
     return out
 
 

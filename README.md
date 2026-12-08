@@ -1,0 +1,132 @@
+# Bundle Studio
+
+Editor web (y CLI) para bundles **UnityFS**: `assetindexer.*`, `.bundle`, cualquier archivo
+que empiece con la firma `UnityFS`.
+
+No hace falta saber programar: subes el archivo, la web te dice qué es, qué cambia,
+y te devuelve el bundle listo para poner en el juego.
+
+---
+
+## Qué resuelve
+
+| Problema típico | Qué hace la web |
+|---|---|
+| "Convertí el mod y en el juego no pasa nada" | Detecta y quita la **bandera de cifrado UnityCN (0x200)** que casi todos los repacks dejan puesta. Con esa bandera el juego intenta descifrar un archivo que no está cifrado y lo descarta en silencio. |
+| "¿Está roto el archivo?" | **Escáner**: dice versión de Unity, formato, flags, si el cifrado es de verdad o solo la bandera, cuántos objetos tiene, si sobran bytes al final y te deja **descargar el archivo ya arreglado**. |
+| "No sé qué cambia este mod" | **Comparar**: diff campo por campo, con Path ID + ruta + valor antes/después, y lista de **objetos borrados/añadidos**. Descarga `.txt`, `.json` y `reglas.json` listo para aplicar. |
+| "Quiero el mod en otro build, pero sin arrastrar nada más" | **Aplicar a otro bundle**: copia solo los campos que cambian del mod al original de destino (por Path ID o por nombre). El resto del destino (texturas, materiales, recetas) se queda como estaba. |
+| "El mod es de iOS y lo quiero en Android" | **Convertir**: usa el original de tu build como molde (nombre, versión de Unity, índice, tamaño) y devuelve el bundle adaptado. |
+| "Quiero tocar la hitbox" | **Huesos**: lista los huesos (`meshData.umaBones`) con posición/rotación/escala editables y descarga el bundle ya parcheado. |
+| "Este bundle no abre" | **Clave**: si el cifrado es real, se le puede poner la clave de 16 caracteres o buscarla dentro del `global-metadata.dat` del juego. |
+
+---
+
+## Arrancar en local
+
+```bash
+python3 -m venv venv
+. venv/bin/activate           # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+python app.py                 # abre http://127.0.0.1:5000
+```
+
+En Termux / ExaGear es lo mismo (Termux: `pkg install python`, luego los mismos pasos).
+Si no tienes navegador a mano, usa el CLI:
+
+```bash
+python3 cli.py info    archivo.bundle
+python3 cli.py diff    original.bundle mod.bundle
+python3 cli.py replicar original_destino.bundle cambios.json salida.bundle [--name] [--borrar]
+python3 cli.py convert mod.bundle original_destino.bundle salida.bundle --index
+python3 cli.py bones   archivo.bundle
+python3 cli.py set     archivo.bundle salida.bundle -9165109095992080675 "meshData.umaBones[8].scale.x" 1.55
+```
+
+---
+
+## Desplegar gratis en Render (igual que antes)
+
+1. Sube esta carpeta a un repositorio de GitHub (o usa "Deploy from a folder").
+2. Render → **New → Web Service** → conecta el repo.
+3. Build command: `pip install -r requirements.txt`
+4. Start command:
+   `gunicorn app:app --bind 0.0.0.0:$PORT --timeout 300 --workers 1`
+5. Variables de entorno (opcional):
+
+| Variable | Para qué |
+|---|---|
+| `ACCESS_KEYS` | contraseñas separadas por coma. Si la pones, la web pide clave al entrar. Vacío = abierta. |
+| `SECRET_KEY` | opcional. Semilla de la cookie de sesión. Si no la pones, se deriva de `ACCESS_KEYS`. |
+| `UNITYCN_KEY` | clave de 16 caracteres para bundles cifrados de verdad. |
+| `MAX_MB` | tamaño máximo de subida en MB (por defecto 300). |
+
+Con `render.yaml` incluido puedes desplegar directamente como Blueprint.
+
+### Poner la clave de acceso (candado)
+
+1. Render → tu servicio `bundle-studio` → pestaña **Environment**.
+2. **Add Environment Variable** → Key: `ACCESS_KEYS` · Value: tu clave (sin espacios).
+   - Varias claves: sepáralas con coma, `miaclave,otraclave`.
+   - Solo letras, números y guiones. Largo recomendado: 12+ caracteres.
+3. **Save Changes** → Render redespliega solo (1–2 min).
+4. Al terminar, entra a la URL: te saldrá la pantalla **Acceso privado**. Escribes la clave y entras.
+   La sesión queda guardada 30 días en ese navegador. Arriba a la derecha tienes **Salir 🔒**.
+
+- Para cambiarla: editas el valor de `ACCESS_KEYS` y guardas. Los navegadores con la clave vieja
+  guardada tendrán que volver a entrar (la cookie deja de valer automáticamente).
+- Para quitar el candado: borras la variable `ACCESS_KEYS` o la dejas vacía.
+- `cli.py` y `curl` siguen funcionando con la cabecera `X-Key: tuclave`.
+
+> Plan gratis = 512 MB de RAM. Sirve de sobra para bundles de avatares (decenas de KB).
+> Para bundles enormes (texturas/shaders de cientos de MB) hace falta más RAM: sube de plan
+> o usa el CLI en tu PC.
+
+---
+
+## Cómo se usa (orden correcto)
+
+1. **Escanear** el archivo que vas a tocar. Mira tres cosas: objetos > 0, versión de Unity,
+   y si dice "bandera de cifrado puesta sin estarlo". Si sale el botón de arreglar, úsalo:
+   quita la bandera falsa y recorta los bytes que sobran.
+2. **Comparar** original vs mod → descarga el `.txt`. Ahí está la receta exacta.
+3. Elige una de las dos formas:
+   - **Convertir**: reempaqueta el mod entero usando el original de tu build como molde.
+   - **Aplicar a otro bundle**: copia solo los cambios al original de destino.
+4. **Verificar**: vuelve a Escanear el archivo descargado. Tiene que abrir y tener objetos.
+5. Reemplaza en la carpeta del juego (guardando copia del original).
+
+Regla de oro: **el nombre del archivo manda**. Si el bundle no se llama exactamente como el
+que espera tu build (`assetindexer.XXXXXXXX~3D`), el juego no lo carga y "no pasa nada".
+
+---
+
+## Notas técnicas
+
+- La bandera `0x200` en `flags` = `UsesAssetBundleEncryption` (UnityCN, builds de Unity China).
+  En muchísimos repacks está puesta sin que el contenido esté cifrado. Quitarla son 4 bytes de
+  la cabecera y no toca el contenido.
+- El nombre de archivo `assetindexer.XXXX~3D` es base64 con `~` en lugar de `%`
+  (`~3D` = `=`, `~2F` = `/`) de un hash de 20 bytes que calcula el build. No se puede "adivinar":
+  por eso la conversión usa el original de destino como molde y copia su nombre.
+- El contenido del avatar (mallas, huesos, recetas) es igual en iOS y Android en la misma
+  versión; lo que cambia es el índice (`Items`) que registra el bundle.
+- La salida se guarda sin cifrado y sin bandera: es lo que acepta el juego (los bundles
+  antiguos que funcionan también están así).
+
+## Estructura
+
+```
+app.py          web (Flask) + interfaz
+bundlecore.py   abrir / leer / comparar / editar / reempaquetar
+cli.py          misma cosa sin navegador
+gen_reporte.py  genera el informe de una carpeta de bundles
+requirements.txt
+render.yaml
+```
+
+## Aviso
+
+Herramienta de edición de archivos. Úsala con tus propios archivos, con cuenta secundaria y
+guardando copia del original. Nada de esto está pensado para servidores en línea ni para
+afectar a otras personas.

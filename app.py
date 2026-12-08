@@ -189,6 +189,24 @@ def download(data: bytes, name: str, log=None, extra=None):
 
 
 # ---------------------------------------------------------------- informe
+def _ficha(tag, f):
+    L = [f"[{tag}]",
+         f"   Unity       : {f['unity_revision']}",
+         f"   Formato     : v{f['format']}",
+         f"   Flags       : 0x{f['flags']:X}"]
+    if f.get("declarado") and f.get("declarado") != f.get("size"):
+        L.append(f"   Tamaño      : {f['size']} bytes reales · cabecera dice {f['declarado']}")
+    else:
+        L.append(f"   Tamaño      : {f['size']} bytes")
+    L.append(f"   Cifrado     : {'sí (UnityCN real)' if f['encrypted'] else 'no'}")
+    if f.get("fake_flag"):
+        L.append("   Aviso       : traía la bandera de cifrado puesta sin estarlo (se limpió)")
+    if f.get("reparado"):
+        L.append(f"   Reparación  : {f.get('reparacion')}")
+    L.append(f"   Objetos     : {f['objetos']}")
+    return L
+
+
 def build_report(res, a_name, b_name):
     L = []
     L.append("=" * 78)
@@ -197,23 +215,17 @@ def build_report(res, a_name, b_name):
     L.append(f"Original   : {a_name}  ({res['a']['size']} bytes)")
     L.append(f"Modificado : {b_name}  ({res['b']['size']} bytes)")
     L.append("")
-    for tag, k in (("ORIGINAL", "a"), ("MODIFICADO", "b")):
-        f = res[k]
-        L.append(f"[{tag}]")
-        L.append(f"   Unity       : {f['unity_revision']}")
-        L.append(f"   Formato     : v{f['format']}")
-        L.append(f"   Flags       : 0x{f['flags']:X}")
-        L.append(f"   Cifrado     : {'sí (UnityCN real)' if f['encrypted'] else 'no'}")
-        if f["fake_flag"]:
-            L.append("   Aviso       : traía la bandera de cifrado puesta sin estarlo (se limpió)")
-        L.append(f"   Objetos     : {f['objetos']}")
-        L.append("")
+    L += _ficha("ORIGINAL", res["a"])
+    L.append("")
+    L += _ficha("MODIFICADO", res["b"])
+    L.append("")
+
     cambios = res["cambios"]
     L.append("-" * 78)
     L.append(f"CAMBIOS REALES: {len(cambios)} campo(s) en {len(res['objetos_cambiados'])} objeto(s)")
     L.append("-" * 78)
     if not cambios:
-        L.append("No hay diferencias de contenido. Los dos archivos son iguales por dentro.")
+        L.append("No hay campos distintos entre los dos archivos.")
     por_obj = {}
     for c in cambios:
         por_obj.setdefault(c["pid"], {"name": c["name"], "type": c["type"], "campos": []})
@@ -225,22 +237,70 @@ def build_report(res, a_name, b_name):
             L.append(f"     {c['path']}")
             L.append(f"         antes  : {c['a']}")
             L.append(f"         después: {c['b']}")
+
+    borrados = res.get("borrados") or []
+    L.append("")
+    L.append("-" * 78)
+    L.append(f"OBJETOS QUE DESAPARECIERON EN EL MOD: {len(borrados)}")
+    L.append("-" * 78)
+    if not borrados:
+        L.append("Ninguno: el mod no borra objetos, solo cambia valores.")
+    for b in borrados:
+        L.append("")
+        L.append(f"### Path ID {b['pid']}   [{b['type']}]   {b['name'] or '(sin nombre)'}"
+                 + ("   ← ERA UN SCRIPT" if b.get("es_script") else ""))
+        L.append("     el original lo tiene y el mod NO → si lo copias, el juego pierde "
+                 "ese script/objeto")
+        for c in b["campos"]:
+            L.append(f"     {c['path']} = {c['value']}")
+
+    agre = res.get("agregados") or []
+    L.append("")
+    L.append("-" * 78)
+    L.append(f"OBJETOS NUEVOS QUE AÑADE EL MOD: {len(agre)}")
+    L.append("-" * 78)
+    if not agre:
+        L.append("Ninguno.")
+    for a in agre:
+        L.append(f"   + Path ID {a['pid']}   [{a['type']}]   {a['name'] or '(sin nombre)'}")
+
+    ind = res.get("indice") or []
+    if ind:
+        L.append("")
+        L.append("-" * 78)
+        L.append(f"CAMBIOS EN EL ÍNDICE DE ASSETS (m_Container / m_PreloadTable): {len(ind)}")
+        L.append("-" * 78)
+        for c in ind[:80]:
+            L.append(f"   Path ID {c['pid']} · {c['path']}")
+            L.append(f"      antes  : {c['a']}")
+            L.append(f"      después: {c['b']}")
+
     L.append("")
     L.append("-" * 78)
     L.append("LISTA CORTA (para copiar/pegar)")
     L.append("-" * 78)
     for c in cambios:
         L.append(f"{c['pid']} | {c['path']} | {c['a']} -> {c['b']}")
+
     L.append("")
     L.append("-" * 78)
     L.append("CÓMO REPLICARLO")
     L.append("-" * 78)
-    L.append("1) Abre el archivo LIMPIO (el original de tu build).")
-    L.append("2) Para cada línea de la lista de arriba: busca ese Path ID y cambia")
-    L.append("   ese campo por el valor 'después'.")
-    L.append("3) Guarda el bundle y comprueba que NO quede la bandera de cifrado")
-    L.append("   puesta (this app ya la quita sola).")
-    L.append("4) Deja el archivo con el NOMBRE exacto del original de tu build.")
+    L.append("AUTOMÁTICO (recomendado):")
+    L.append("  1) Pestaña Comparar → abajo pon el archivo LIMPIO del OTRO build.")
+    L.append("  2) Pulsa 'Aplicar estos cambios a otro bundle'.")
+    L.append("     · Modo 'Path ID' → para el mismo build (mismo formato/plataforma).")
+    L.append("     · Modo 'Nombre' → para otro build donde los Path ID cambian.")
+    L.append("  3) Si el informe dice que desaparecieron objetos, marca 'copiar también "
+             "los borrados'.")
+    L.append("")
+    L.append("A MANO:")
+    L.append("  1) Abre el archivo LIMPIO (el original de tu build).")
+    L.append("  2) Para cada línea de la lista de arriba: busca ese Path ID y cambia")
+    L.append("     ese campo por el valor 'después'.")
+    L.append("  3) Guarda el bundle y comprueba que NO quede la bandera de cifrado")
+    L.append("     puesta (esta app ya la quita sola).")
+    L.append("  4) Deja el archivo con el NOMBRE exacto del original de tu build.")
     L.append("")
     return "\n".join(L)
 
@@ -256,19 +316,46 @@ def api_scan():
     p = os.path.join(d, "src.bin")
     f.save(p)
     open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(name)
+    diag = bc.diagnostico(open(p, "rb").read())
     try:
         op = bc.open_bundle(p, KEY, name)
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
-        return jsonify(error=str(e)), 400
+        return jsonify(error=str(e), diag=diag), 400
     objs = bc.list_objects(op.env)
     info = dict(op.info)
+    info.pop("diag", None)
     info["objetos"] = len(objs)
     info["nombre"] = name
     info["cifrado"] = info["encrypted"]
     info["bandera_falsa"] = info["fake_flag"]
     info["sigs"] = bool(read_sigs(p))
-    return jsonify(id=job, info=info, objects=objs, note=info["note"])
+    return jsonify(id=job, info=info, objects=objs, note=info["note"], diag=diag,
+                   reparado=info["reparado"], reparacion=info["reparacion"],
+                   reparaciones=info["reparaciones"])
+
+
+@app.post("/api/fix")
+def api_fix():
+    """Arregla tamaño/bandera falsa y devuelve el archivo listo (sin reempaquetar)."""
+    f = request.files.get("file")
+    job = request.form.get("id")
+    try:
+        if f:
+            j, d = new_job("fix")
+            p = os.path.join(d, "src.bin")
+            f.save(p)
+            name = safe_name(f.filename)
+            open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(name)
+        else:
+            d = job_dir(job)
+            p = os.path.join(d, "src.bin")
+            name = read_name(d)
+        data, log, n = bc.reparar_bytes(open(p, "rb").read())
+    except Exception as e:
+        return jsonify(error=f"No pude arreglarlo: {e}"), 400
+    log.append(f"el archivo resultante abre y tiene {n} objetos")
+    return download(data, name, log, {"X-Size": str(len(data))})
 
 
 def read_sigs(path):
@@ -321,55 +408,94 @@ def api_compare():
     fa.save(pa)
     fb.save(pb)
     na, nb = safe_name(fa.filename), safe_name(fb.filename)
+    open(os.path.join(d, "na.txt"), "w", encoding="utf-8").write(na)
+    open(os.path.join(d, "nb.txt"), "w", encoding="utf-8").write(nb)
     try:
         oa = bc.open_bundle(pa, KEY, na)
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error=f"No pude abrir el ORIGINAL: {e}"), 400
+    try:
         ob = bc.open_bundle(pb, KEY, nb)
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
-        return jsonify(error=str(e)), 400
+        return jsonify(error=f"No pude abrir el MODIFICADO: {e}"), 400
 
-    A = {str(o.path_id): (o, tt) for o, tt in bc.iter_objects(oa.env) if tt is not None}
-    B = {str(o.path_id): (o, tt) for o, tt in bc.iter_objects(ob.env) if tt is not None}
-    cambios = []
-    for pid in sorted(set(A) & set(B)):
-        oa_, ta = A[pid]
-        ob_, tb = B[pid]
-        nm = ta.get("m_Name") or bc.obj_name(oa_, ta)
-        for ch in bc.deep_diff(ta, tb):
-            cambios.append({"pid": pid, "name": nm, "type": oa_.type.name,
-                            "path": ch["path"], "a": ch["a"], "b": ch["b"]})
-    solo_a = sorted(set(A) - set(B))
-    solo_b = sorted(set(B) - set(A))
-    objetos = sorted({c["pid"] for c in cambios})
+    res = bc.compare_envs(oa.env, ob.env)
+    if res["objetos_a"] == 0:
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error="El archivo ORIGINAL está vacío por dentro (0 objetos): "
+                            "no sirve como base para comparar. Usa el original real "
+                            "de tu build."), 400
+    if res["objetos_b"] == 0:
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error="El archivo MODIFICADO está vacío por dentro (0 objetos): "
+                            "no es un mod, es un bundle en blanco."), 400
 
-    def finfo(op, name, n):
+    def finfo(op, name):
         i = dict(op.info)
-        i["objetos"] = len(A) if op is oa else len(B)
+        i.pop("diag", None)
         i["nombre"] = name
+        i["objetos"] = len({str(o.path_id) for o, tt in bc.iter_objects(op.env)
+                            if tt is not None})
         return i
 
-    res = {"a": finfo(oa, na, 0), "b": finfo(ob, nb, 1), "cambios": cambios,
-           "objetos_cambiados": objetos, "solo_original": solo_a, "solo_mod": solo_b,
-           "id": job}
-    informe = build_report(res, na, nb)
-    res["informe"] = informe
-    reglas = [{"pid": c["pid"], "path": c["path"], "value": c["b"]} for c in cambios]
-    res["reglas"] = reglas
+    cambios = res["cambios"]
+    payload = {"id": job, "a": finfo(oa, na), "b": finfo(ob, nb),
+               "cambios": cambios, "objetos_cambiados": res["objetos_cambiados"],
+               "borrados": res["borrados"], "agregados": res["agregados"],
+               "indice": res["indice"], "solo_original": res["solo_original"],
+               "solo_mod": res["solo_mod"]}
+    informe = build_report(payload, na, nb)
+    payload["informe"] = informe
+    reglas = [{"pid": c["pid"], "name": c["name"], "type": c["type"],
+               "path": c["path"], "value": c["b"]} for c in cambios]
+    payload["reglas"] = reglas
     open(os.path.join(d, "informe.txt"), "w", encoding="utf-8").write(informe)
     open(os.path.join(d, "cambios.json"), "w", encoding="utf-8").write(
         json.dumps({"archivo_original": na, "archivo_modificado": nb,
-                    "cambios": cambios, "reglas": reglas}, ensure_ascii=False, indent=1))
-    res["descargas"] = {"txt": f"/api/file/{job}/informe.txt",
-                        "json": f"/api/file/{job}/cambios.json"}
-    return jsonify(res)
+                    "cambios": cambios, "borrados": res["borrados"],
+                    "agregados": res["agregados"], "reglas": reglas},
+                   ensure_ascii=False, indent=1))
+    payload["descargas"] = {"txt": f"/api/file/{job}/informe.txt",
+                            "json": f"/api/file/{job}/cambios.json",
+                            "reglas": f"/api/file/{job}/reglas.json"}
+    return jsonify(payload)
 
 
 @app.get("/api/file/<job>/<what>")
 def api_file(job, what):
     d = job_dir(job)
-    if what not in ("informe.txt", "cambios.json"):
+    permitidos = ("informe.txt", "cambios.json", "reglas.json",
+                  "informe-conversion.txt", "name.txt")
+    if what not in permitidos:
         return jsonify(error="no existe"), 404
-    return download(open(os.path.join(d, what), "rb").read(), what)
+    p = os.path.join(d, what)
+    if not os.path.exists(p):
+        if what == "reglas.json":
+            try:
+                cj = json.load(open(os.path.join(d, "cambios.json"), encoding="utf-8"))
+                open(p, "w", encoding="utf-8").write(
+                    json.dumps(cj.get("reglas", []), ensure_ascii=False, indent=1))
+            except Exception:
+                return jsonify(error="no existe"), 404
+        else:
+            return jsonify(error="no existe"), 404
+    return download(open(p, "rb").read(), what)
+
+
+@app.get("/api/out/<job>")
+def api_out(job):
+    d = job_dir(job)
+    p = os.path.join(d, "out.bin")
+    if not os.path.exists(p):
+        return jsonify(error="no existe"), 404
+    name = read_name(d)
+    log = []
+    lp = os.path.join(d, "log.txt")
+    if os.path.exists(lp):
+        log = open(lp, encoding="utf-8").read().splitlines()
+    return download(open(p, "rb").read(), name, log)
 
 
 @app.post("/api/convert")
@@ -432,18 +558,150 @@ def api_convert():
         name = nmod
     out_name = os.path.join(d, "out.bin")
     open(out_name, "wb").write(out)
+    open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(name)
 
     # comprobación: el resultado tiene que abrir y conservar los objetos
+    resumen = {}
+    chk = None
     try:
         chk = bc.open_bundle(out_name, KEY, name)
-        n_obj = len(list(chk.env.objects))
+        n_obj = len({str(o.path_id) for o, tt in bc.iter_objects(chk.env)
+                     if tt is not None})
         log.append(f"comprobación: el archivo final abre correctamente · {n_obj} objetos")
         if n_obj == 0:
             log.append("✗ AVISO: el archivo final quedó vacío, no lo uses")
     except Exception as e:
         log.append(f"✗ AVISO: el archivo final no abre: {e}")
 
-    return download(out, name, log, {"X-Size": str(len(out))})
+    # qué se ha cambiado respecto al original de destino, en claro
+    cambios = []
+    borrados = []
+    if chk is not None:
+        try:
+            with bc.silencio():
+                ot2 = bc.open_bundle(pt, KEY, ntgt)
+            cmp = bc.compare_envs(ot2.env, chk.env)
+            cambios = cmp["cambios"]
+            borrados = cmp["borrados"]
+            log.append(f"comparado con el original de destino: {len(cambios)} campo(s) "
+                       f"cambiados, {len(borrados)} objeto(s) desaparecidos")
+            if borrados:
+                log.append("ojo: el resultado no tiene objetos que sí están en el "
+                           "original de destino (mira el informe)")
+            resumen = {"objetos": len({str(o.path_id) for o, tt in bc.iter_objects(chk.env)
+                                       if tt is not None}),
+                       "cambios": len(cambios),
+                       "objetos_cambiados": len(cmp["objetos_cambiados"]),
+                       "borrados": [{"pid": b["pid"], "type": b["type"],
+                                     "name": b["name"]} for b in borrados[:60]],
+                       "tam_destino": len(tgt_buf), "tam_resultado": len(out)}
+        except Exception as e:
+            log.append(f"aviso: no pude comparar con el destino ({e})")
+
+    inf_lines = [f"INFORME DE CONVERSIÓN",
+                 f"mod        : {nmod}",
+                 f"destino    : {ntgt}",
+                 f"resultado  : {name}  ({len(out)} bytes)",
+                 f"unity      : {th['unity_revision']}",
+                 f"objetos    : {resumen.get('objetos', '?')}",
+                 f"cambios    : {resumen.get('cambios', '?')} campos",
+                 "", "--- DIARIO ---"]
+    inf_lines += log
+    if cambios:
+        inf_lines += ["", "--- CAMBIOS RESPECTO AL ORIGINAL DE DESTINO ---"]
+        for c in cambios:
+            inf_lines.append(f"{c['pid']} | {c['path']} | {c['a']} -> {c['b']}")
+    if borrados:
+        inf_lines += ["", "--- OBJETOS QUE NO ESTÁN EN EL RESULTADO ---"]
+        for b in borrados:
+            inf_lines.append(f"{b['pid']} | {b['type']} | {b['name']}")
+    open(os.path.join(d, "informe-conversion.txt"), "w", encoding="utf-8").write(
+        "\n".join(inf_lines))
+    open(os.path.join(d, "log.txt"), "w", encoding="utf-8").write("\n".join(log))
+    return jsonify(id=job, nombre=name, size=len(out), log=log, resumen=resumen,
+                   cambios=cambios[:400], borrados=[{"pid": b["pid"], "type": b["type"],
+                                                     "name": b["name"]} for b in borrados],
+                   descarga=f"/api/out/{job}",
+                   informe_url=f"/api/file/{job}/informe-conversion.txt")
+
+
+@app.post("/api/replicate")
+def api_replicate():
+    """Copia los cambios de una comparación a un bundle limpio de otro build."""
+    ft = request.files.get("target")
+    if not ft:
+        return jsonify(error="Falta el archivo limpio donde aplicar los cambios"), 400
+    try:
+        rules = json.loads(request.form.get("rules") or "[]")
+    except Exception:
+        return jsonify(error="Las reglas no son JSON válido"), 400
+    if not rules:
+        return jsonify(error="No hay cambios que aplicar (compara dos archivos antes)"), 400
+    match = request.form.get("match") or "pid"
+    try:
+        borrar = json.loads(request.form.get("borrar") or "[]")
+    except Exception:
+        borrar = []
+    job, d = new_job("rep")
+    pt = os.path.join(d, "target.bin")
+    ft.save(pt)
+    ntgt = safe_name(ft.filename)
+    open(os.path.join(d, "ntgt.txt"), "w", encoding="utf-8").write(ntgt)
+    tgt_buf = open(pt, "rb").read()
+    try:
+        ot = bc.open_bundle(pt, KEY, ntgt)
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error=f"No pude abrir el archivo limpio: {e}"), 400
+    log = [f"base: {ntgt} · {len(borrar)} borrado(s) previstos · modo {match}"]
+    if ot.info["note"]:
+        log.append(ot.info["note"])
+    ok, log = bc.apply_rules(ot.env, rules, log=log, match=match)
+    n_borr = 0
+    if request.form.get("deletes") == "1" and borrar:
+        n_borr, log = bc.delete_objects(ot.env, borrar, log=log)
+    if ok == 0 and n_borr == 0:
+        return jsonify(error="No se pudo aplicar ningún cambio: los Path ID / nombres "
+                             "no coinciden con este archivo. Prueba el modo 'Nombre'.",
+                       log=log), 400
+    out = bc.save_bundle(ot.env, request.form.get("packer") or "original")
+    out, note = bc.force_header_from(out, tgt_buf)
+    if note:
+        log.append(note)
+    if request.form.get("size") == "1" and len(out) < len(tgt_buf):
+        out = bc.pad_to(out, len(tgt_buf))
+        log.append(f"tamaño igualado al original: {len(out)} bytes")
+    out_name = os.path.join(d, "out.bin")
+    open(out_name, "wb").write(out)
+    open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(ntgt)
+
+    resumen, cambios, borrados = {}, [], []
+    try:
+        chk = bc.open_bundle(out_name, KEY, ntgt)
+        n_obj = len({str(o.path_id) for o, tt in bc.iter_objects(chk.env)
+                     if tt is not None})
+        log.append(f"comprobación: el archivo final abre correctamente · {n_obj} objetos")
+        with bc.silencio():
+            ot2 = bc.open_bundle(pt, KEY, ntgt)
+        cmp = bc.compare_envs(ot2.env, chk.env)
+        cambios, borrados = cmp["cambios"], cmp["borrados"]
+        log.append(f"comprobado: {len(cambios)} campo(s) cambiados respecto a la base")
+        resumen = {"objetos": n_obj, "cambios": len(cambios),
+                   "objetos_cambiados": len(cmp["objetos_cambiados"]),
+                   "borrados_count": len(borrados)}
+    except Exception as e:
+        log.append(f"✗ AVISO: el archivo final no abre: {e}")
+    inf = ["INFORME DE COPIA DE CAMBIOS", f"base: {ntgt}", f"resultado: {len(out)} bytes",
+           "", "--- DIARIO ---"] + log
+    if cambios:
+        inf += ["", "--- CAMBIOS APLICADOS ---"]
+        inf += [f"{c['pid']} | {c['path']} | {c['a']} -> {c['b']}" for c in cambios]
+    open(os.path.join(d, "informe-conversion.txt"), "w", encoding="utf-8").write(
+        "\n".join(inf))
+    open(os.path.join(d, "log.txt"), "w", encoding="utf-8").write("\n".join(log))
+    return jsonify(id=job, nombre=ntgt, size=len(out), log=log, resumen=resumen,
+                   cambios=cambios[:400], descarga=f"/api/out/{job}",
+                   informe_url=f"/api/file/{job}/informe-conversion.txt")
 
 
 @app.post("/api/patch")
@@ -584,13 +842,25 @@ GUIA = [
     ("2. Mira qué archivo es (1 segundo)", [
         "Entra en la pestaña Escanear y súbelo.",
         "Arriba te dice: versión de Unity, formato, flags, si está cifrado y cuántos objetos tiene.",
+        "Si pone que sobran bytes al final (la cabecera dice menos de lo que pesa), ese archivo está mal "
+        "y muchos programas fallan con él: pulsa 'Descargar el archivo arreglado'.",
         "Si dice 'traía la bandera de cifrado puesta sin estarlo' ya sabes por qué tu mod no hacía nada.",
         "Guarda el texto de la versión de Unity: tiene que coincidir con el de tu build.",
     ]),
     ("3. Compara el mod con el original", [
         "Pestaña Comparar: sube el ORIGINAL de tu build y el MOD que quieres copiar.",
         "Descarga el informe .txt: ahí sale cada Path ID, cada campo y el valor antes/después.",
+        "Mira la lista de 'objetos que desaparecieron': si el mod BORRA un script o un objeto que tu "
+        "build sí tiene, copiarlo tal cual hace que el juego pierda cosas y no arranque igual.",
         "Si el informe dice 'no hay diferencias', ese mod no cambia nada por dentro.",
+    ]),
+    ("4. Lleva esos cambios a otro archivo (lo mejor para cambiar de build)", [
+        "En la misma pestaña Comparar, abajo del todo: 'Aplicar estos cambios a otro bundle'.",
+        "Sube el archivo LIMPIO de tu build y pulsa aplicar: solo se escriben los campos de la "
+        "comparación, nada más (el archivo queda con su tamaño, su nombre y sin bandera).",
+        "Modo 'Path ID': mismo build (aunque sea de otra plataforma). Modo 'Nombre': otro build donde "
+        "los Path ID ya no coinciden.",
+        "Si en el informe salían objetos borrados y los quieres copiar también, marca la casilla.",
     ]),
     ("4. Convierte el mod a tu plataforma", [
         "Pestaña Convertir: arriba el MOD, abajo el ORIGINAL de tu build (el de tu móvil).",
@@ -604,11 +874,30 @@ GUIA = [
         "Cierra el juego del todo (quítalo de recientes) y vuelve a entrar.",
         "Si no cambia nada: vuelve a Escanear tu archivo final; si no abre o dice 0 objetos, no sirve.",
     ]),
+    ("5b. Hacerlo todo desde ExaGear (paso a paso)", [
+        "ExaGear es un Android dentro de tu PC. Lo que preparas en la web está en el PC; hay que "
+        "meterlo en la carpeta del juego que ve ExaGear.",
+        "1) En el PC, descarga el archivo desde la web (se va a la carpeta Descargas).",
+        "2) Abre ExaGear y entra en el explorador de carpetas (icono de carpeta / 'Mi PC').",
+        "3) Busca la carpeta Descargas del PC y copia el archivo que acabas de bajar.",
+        "4) Dentro de ExaGear ve a la carpeta del juego: normalmente "
+        "Android/data/<paquete del juego>/files/… o la carpeta del OBB.",
+        "5) Pega y di que sí a sobrescribir. Si Android/data no deja pegar, instala ZArchiver "
+        "DENTRO de ExaGear y dale permiso de almacenamiento: así sí deja.",
+        "6) Cierra el juego del todo desde el administrador de tareas de ExaGear (no lo dejes en "
+        "segundo plano) y vuelve a abrirlo.",
+        "Truco: si el juego se cierra solo al entrar, casi siempre es tamaño o bandera del archivo. "
+        "Vuelve a Escanear la versión final: tiene que abrir con los mismos objetos y sin la bandera.",
+    ]),
     ("6. Ajustar hitbox / huesos", [
         "Pestaña Huesos: carga el bundle y elige BaseBoneMale_Mesh o BaseBoneFemale_Mesh.",
         "Cada hueso tiene posición, rotación y escala. La escala es lo que más se nota.",
-        "Sube la escala de los huesos del cuerpo (1.3 a 1.6 suele bastar) y descarga.",
+        "Usa el buscador (head, hand, spine, weapon…) para quedarte solo con los huesos que te interesan.",
+        "Con el buscador puesto, escribe la escala y pulsa 'Rellenar la escala': se la pone a los "
+        "que quedan a la vista. Luego pulsa 'Guardar cambios y descargar'.",
+        "Sube la escala de los huesos del cuerpo (1.3 a 1.6 suele bastar), no de todo el esqueleto.",
         "Cambia poco a poco: si exageras, el modelo se deforma y se ve raro.",
+        "Los que llevan [cabeza] o [mano] son los que más afectan al hitbox.",
     ]),
     ("7. Reglas de oro para no perder tiempo", [
         "Nunca edites sobre un archivo ya modificado: siempre desde el original limpio.",
@@ -738,6 +1027,21 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--ac);font-size:13px}
   <label>Modificado</label><input type="file" id="cmp-b">
   <button class="act" id="cmp-go">Comparar</button>
   <div id="cmp-out"></div>
+  <div id="cmp-rep" style="display:none;margin-top:16px;border-top:1px solid var(--line);padding-top:10px">
+    <h2>Aplicar estos cambios a otro bundle</h2>
+    <p class="hint">Coge solo los campos de arriba y los escribe en otro archivo limpio. Es lo que hay que
+    hacer para pasar un mod de un build a otro: aquí el archivo queda bien de tamaño, de nombre y sin bandera.</p>
+    <label>Bundle limpio donde aplicarlos (el original de tu build)</label><input type="file" id="rep-file">
+    <label>Buscar los objetos por</label>
+    <select id="rep-match">
+      <option value="pid">Path ID igual (mismo build, incluso de otra plataforma)</option>
+      <option value="name">Por nombre (otro build / otra versión, donde los Path ID cambian)</option>
+    </select>
+    <label><input type="checkbox" id="rep-del"> Copiar también los borrados (si el informe dice que desaparecieron objetos)</label>
+    <label><input type="checkbox" id="rep-size"> Igualar el tamaño en bytes al original</label>
+    <button class="act" id="rep-go">Aplicar los cambios y descargar</button>
+    <div id="rep-out"></div>
+  </div>
 </section>
 
 <!-- CONVERTIR -->
@@ -759,6 +1063,17 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--ac);font-size:13px}
   <h2>4 · Huesos / hitbox</h2>
   <label>Bundle</label><input type="file" id="bn-file">
   <button class="act" id="bn-go">Cargar huesos</button>
+  <div id="bn-tools" style="display:none;margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
+    <label>Buscar hueso (ej.: head, hand, spine, weapon)</label>
+    <input type="text" id="bn-filter" placeholder="head">
+    <label>Escala rápida para los huesos filtrados</label>
+    <div style="display:flex;gap:8px;align-items:center">
+      <input type="number" id="bn-scale" step="0.05" value="1.5" style="width:120px">
+      <button class="gh" style="margin:0" onclick="applyScale()">Rellenar la escala</button>
+    </div>
+    <p class="hint">Rellenar solo cambia los números en pantalla: para que se guarden, pulsa
+    «Guardar cambios y descargar» abajo del todo.</p>
+  </div>
   <div id="bn-out"></div>
 </section>
 
@@ -824,18 +1139,22 @@ $('#scan-go').onclick = async ()=>{
     const r = await fetch('/api/scan',{method:'POST',body:hdrsForm(fd),headers:headers()});
     const j = await r.json();
     if(j.error){ $('#scan-out').innerHTML = `<pre class="bad">${j.error}</pre>`; return; }
-    const i=j.info;
+    const i=j.info, dg=j.diag||{};
     let h = '<div class="kv">';
     h += fmt('Nombre', i.nombre);
-    h += fmt('Tamaño', i.size+' bytes');
+    h += fmt('Tamaño', i.size+' bytes' + (dg.sobran && dg.sobran>0? ` <span class="bad">· la cabecera dice ${dg.declarado}: sobran ${dg.sobran} bytes</span>`:''));
     h += fmt('Unity', i.unity_revision+'  ('+i.unity_version+')');
     h += fmt('Formato UnityFS', 'v'+i.format);
     h += fmt('Flags', '0x'+i.flags.toString(16).toUpperCase());
     h += fmt('Cifrado real', i.encrypted? '<span class="bad">sí</span>' : '<span class="ok">no</span>');
-    h += fmt('Bandera falsa', i.fake_flag? '<span class="bad">sí · se limpió</span>' : 'no');
-    h += fmt('Objetos', i.objetos + (i.objetos===0? ' <span class="bad">(vacío: este archivo no sirve)</span>':''));
+    h += fmt('Bandera falsa', i.fake_flag? '<span class="bad">sí · la he quitado</span>' : 'no');
+    h += fmt('Objetos', i.objetos + (i.objetos===0? ' <span class="bad">(vacío: este archivo no sirve para nada)</span>':''));
     h += '</div>';
+    if(j.reparado) h += `<pre class="ok">Reparado: ${j.reparacion}
+El archivo que abres aquí ya está limpio. Para usarlo fuera (ExaGear, el juego), descarga la versión arreglada.</pre>
+    <button class="gh" onclick="fixNow('${j.id}')">Descargar el archivo arreglado</button>`;
     if(i.note) h += `<pre>${i.note}</pre>`;
+    if(dg && dg.ok===false) h += `<pre class="bad">${dg.mensaje||''}</pre>`;
     h += '<details><summary>Ver objetos ('+j.objects.length+')</summary><table><tr><th>Path ID</th><th>Tipo</th><th>Nombre</th></tr>';
     j.objects.forEach(o=> h+=`<tr><td>${o.id}</td><td>${o.type}</td><td>${o.name||''}</td></tr>`);
     h += '</table></details>';
@@ -850,8 +1169,17 @@ async function dump(id){
   if(!r.ok){ alert((await r.json()).error||'error'); return; }
   const o = await saveBlob(r,'dump.json'); alert('Descargado: '+o.name);
 }
+async function fixNow(id){
+  const fd = new FormData(); fd.append('id', id);
+  const r = await fetch('/api/fix',{method:'POST',body:hdrsForm(fd),headers:headers()});
+  if(!r.ok){ alert((await r.json()).error||'error'); return; }
+  const o = await saveBlob(r,'arreglado.bin');
+  alert('Descargado: '+o.name+' ('+o.size+' bytes)');
+}
 
 // ---------- comparar
+let lastCmp=null;
+const esc = s => String(s).replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]));
 $('#cmp-go').onclick = async ()=>{
   const a=$('#cmp-a').files[0], b=$('#cmp-b').files[0];
   if(!a||!b) return alert('Elige los dos archivos');
@@ -860,17 +1188,31 @@ $('#cmp-go').onclick = async ()=>{
   try{
     const r=await fetch('/api/compare',{method:'POST',body:hdrsForm(fd),headers:headers()});
     const j=await r.json();
-    if(j.error){ $('#cmp-out').innerHTML=`<pre class="bad">${j.error}</pre>`; return; }
+    if(j.error){ $('#cmp-out').innerHTML=`<pre class="bad">${esc(j.error)}</pre>`; $('#cmp-rep').style.display='none'; return; }
+    lastCmp=j;
     let h = `<div class="kv">
       ${fmt('Campos distintos', j.cambios.length)}
       ${fmt('Objetos tocados', j.objetos_cambiados.length)}
-      ${fmt('Solo en original', j.solo_original.length)}
-      ${fmt('Solo en el mod', j.solo_mod.length)}</div>`;
+      ${fmt('Objetos borrados en el mod', j.borrados.length + (j.borrados.length? ' <span class="bad">(el mod los quita)</span>':''))}
+      ${fmt('Objetos nuevos en el mod', j.agregados.length)}
+      ${fmt('Cambios en el índice', (j.indice||[]).length)}</div>`;
     h += `<button class="gh" onclick="dl('${j.id}','informe.txt')">Descargar informe .txt</button>`;
     h += `<button class="gh" onclick="dl('${j.id}','cambios.json')">Descargar .json</button>`;
-    h += '<pre>'+j.informe.replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))+'</pre>';
+    h += `<button class="gh" onclick="dl('${j.id}','reglas.json')">Descargar reglas .json</button>`;
+    if(j.borrados.length){
+      h += '<details open><summary>Objetos que el mod borra ('+j.borrados.length+')</summary><table><tr><th>Path ID</th><th>Tipo</th><th>Nombre</th></tr>';
+      j.borrados.forEach(o=> h+=`<tr><td>${o.pid}</td><td>${esc(o.type)}${o.es_script?' <span class="bad">script</span>':''}</td><td>${esc(o.name||'')}</td></tr>`);
+      h += '</table></details>';
+    }
+    if(j.agregados.length){
+      h += '<details><summary>Objetos nuevos ('+j.agregados.length+')</summary><table><tr><th>Path ID</th><th>Tipo</th><th>Nombre</th></tr>';
+      j.agregados.forEach(o=> h+=`<tr><td>${o.pid}</td><td>${esc(o.type)}</td><td>${esc(o.name||'')}</td></tr>`);
+      h += '</table></details>';
+    }
+    h += '<pre>'+esc(j.informe)+'</pre>';
     $('#cmp-out').innerHTML=h;
-  }catch(e){ $('#cmp-out').innerHTML='<pre class="bad">'+e+'</pre>'; }
+    $('#cmp-rep').style.display='block';
+  }catch(e){ $('#cmp-out').innerHTML='<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
 };
 async function dl(id,what){
@@ -878,6 +1220,34 @@ async function dl(id,what){
   if(!r.ok){ alert('no disponible'); return; }
   await saveBlob(r,what);
 }
+$('#rep-go').onclick = async ()=>{
+  if(!lastCmp) return alert('Primero compara dos archivos');
+  const f=$('#rep-file').files[0]; if(!f) return alert('Elige el bundle limpio donde aplicar los cambios');
+  const btn=$('#rep-go'); busy(btn,true,'Aplicando…');
+  const fd=new FormData();
+  fd.append('target',f);
+  fd.append('rules',JSON.stringify(lastCmp.reglas||[]));
+  fd.append('match',$('#rep-match').value);
+  fd.append('deletes',$('#rep-del').checked?'1':'0');
+  fd.append('borrar',JSON.stringify((lastCmp.borrados||[]).map(b=>b.pid)));
+  fd.append('size',$('#rep-size').checked?'1':'0');
+  try{
+    const r=await fetch('/api/replicate',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j=await r.json();
+    if(j.error){ $('#rep-out').innerHTML=`<pre class="bad">${esc(j.error)}\n\n${esc((j.log||[]).join('\n'))}</pre>`; return; }
+    const o=await saveBlob(await fetch(j.descarga+'?x='+Date.now(),{headers:headers()}), j.nombre);
+    let h=`<pre class="ok">Listo: ${esc(o.name)} (${o.size} bytes)
+`+esc(j.log.join('\n'))+'</pre>';
+    if(j.cambios.length){
+      h+='<details><summary>Cambios que se aplicaron ('+j.cambios.length+')</summary><table><tr><th>Path ID</th><th>Campo</th><th>Antes</th><th>Después</th></tr>';
+      j.cambios.forEach(c=>h+=`<tr><td>${c.pid}</td><td>${esc(c.path)}</td><td>${esc(c.a)}</td><td>${esc(c.b)}</td></tr>`);
+      h+='</table></details>';
+    }
+    h+=`<button class="gh" onclick="window.open('${j.informe_url}','_blank')">Ver informe completo</button>`;
+    $('#rep-out').innerHTML=h;
+  }catch(e){ $('#rep-out').innerHTML='<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
 
 // ---------- convertir
 $('#cvt-go').onclick = async ()=>{
@@ -891,14 +1261,34 @@ $('#cvt-go').onclick = async ()=>{
   fd.append('rename', $('#cvt-rename').checked?'1':'0');
   try{
     const r=await fetch('/api/convert',{method:'POST',body:hdrsForm(fd),headers:headers()});
-    if(!r.ok){ const j=await r.json(); $('#cvt-out').innerHTML=`<pre class="bad">${j.error}</pre>`; return; }
-    const o=await saveBlob(r,'convertido.bin');
-    $('#cvt-out').innerHTML = `<pre class="ok">Listo: ${o.name} (${o.size} bytes)
-
-`+o.log.join('\n')+'</pre>';
-  }catch(e){ $('#cvt-out').innerHTML='<pre class="bad">'+e+'</pre>'; }
+    const j=await r.json();
+    if(!r.ok||j.error){ $('#cvt-out').innerHTML=`<pre class="bad">${esc(j.error||'error')}\n\n${esc((j.log||[]).join('\n'))}</pre>`; return; }
+    let h=`<pre class="ok">`+esc(j.log.join('\n'))+'</pre>';
+    const s=j.resumen||{};
+    if(s.cambios!==undefined){
+      h+=`<div class="kv">${fmt('Objetos en el resultado', s.objetos)}
+        ${fmt('Campos cambiados vs tu original', s.cambios)}
+        ${fmt('Objetos tocados', s.objetos_cambiados)}
+        ${fmt('Objetos que faltan', (s.borrados||[]).length + ((s.borrados||[]).length? ' <span class="bad">(mira el informe)</span>':''))}</div>`;
+    }
+    if(j.cambios && j.cambios.length){
+      h+='<details><summary>Qué se cambió respecto a tu original ('+j.cambios.length+')</summary><table><tr><th>Path ID</th><th>Campo</th><th>Antes</th><th>Después</th></tr>';
+      j.cambios.forEach(c=>h+=`<tr><td>${c.pid}</td><td>${esc(c.path)}</td><td>${esc(c.a)}</td><td>${esc(c.b)}</td></tr>`);
+      h+='</table></details>';
+    }
+    h+=`<button class="gh" onclick="window.open('${j.informe_url}','_blank')">Ver informe completo</button>`;
+    h+=`<button class="gh" onclick="reDL('${j.descarga}','${esc(j.nombre)}')">Descargar otra vez</button>`;
+    $('#cvt-out').innerHTML=h;
+    await reDL(j.descarga, j.nombre);
+  }catch(e){ $('#cvt-out').innerHTML='<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
 };
+async function reDL(url,name){
+  const r=await fetch(url,{headers:headers()});
+  if(!r.ok){ alert('el archivo ya no está disponible, vuelve a convertir'); return; }
+  const o=await saveBlob(r,name);
+  alert('Descargado: '+o.name+' ('+o.size+' bytes)');
+}
 
 // ---------- huesos
 let lastBones=null;
@@ -917,7 +1307,8 @@ $('#bn-go').onclick = async ()=>{
       h += `<details ${mi===0?'open':''}><summary>${m.name} · ${m.bones.length} huesos (Path ID ${m.pid})</summary>
       <table class="bone"><tr><th>#</th><th>Hueso</th><th>Escala x,y,z</th><th>Pos x,y,z</th></tr>`;
       m.bones.forEach(b=>{
-        h += `<tr><td>${b.i}</td><td>${b.name}</td>
+        const zona = b.zona? ` <span class="ok">[${b.zona}]</span>`:'';
+        h += `<tr data-name="${(b.name||'').toLowerCase()}" data-zona="${b.zona||''}"><td>${b.i}</td><td>${b.name}${zona}</td>
         <td><input data-mi="${mi}" data-b="${b.i}" data-k="scalex" value="${b.scale[0]}">
             <input data-mi="${mi}" data-b="${b.i}" data-k="scaley" value="${b.scale[1]}">
             <input data-mi="${mi}" data-b="${b.i}" data-k="scalez" value="${b.scale[2]}"></td>
@@ -929,10 +1320,28 @@ $('#bn-go').onclick = async ()=>{
     });
     h += `<button class="act" id="bn-save">Guardar cambios y descargar</button>`;
     $('#bn-out').innerHTML=h;
+    $('#bn-tools').style.display='block';
+    $('#bn-filter').oninput = filtroHuesos;
     $('#bn-save').onclick=saveBones;
   }catch(e){ $('#bn-out').innerHTML='<pre class="bad">'+e+'</pre>'; }
   finally{ busy(btn,false); }
 };
+function filtroHuesos(){
+  const q=($('#bn-filter').value||'').trim().toLowerCase();
+  document.querySelectorAll('#bn-out tr[data-name]').forEach(tr=>{
+    tr.style.display = !q || tr.dataset.name.includes(q) || (tr.dataset.zona||'').includes(q) ? '' : 'none';
+  });
+}
+function applyScale(){
+  const v=$('#bn-scale').value;
+  if(v==='') return;
+  let n=0;
+  document.querySelectorAll('#bn-out tr[data-name]').forEach(tr=>{
+    if(tr.style.display==='none') return;
+    tr.querySelectorAll('input[data-k^=scale]').forEach(i=>{ i.value=v; n++; });
+  });
+  if(!n) alert('No hay huesos filtrados: escribe algo en el buscador para elegir cuáles.');
+}
 async function saveBones(){
   const edits={};
   document.querySelectorAll('#bn-out input').forEach(inp=>{

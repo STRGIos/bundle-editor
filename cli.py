@@ -4,6 +4,7 @@
     python3 cli.py info   archivo.bundle
     python3 cli.py dump   archivo.bundle  salida.json
     python3 cli.py diff   original.bundle  mod.bundle
+    python3 cli.py replicar original_destino.bundle cambios.json salida.bundle [--name] [--borrar]
     python3 cli.py convert mod.bundle  original_destino.bundle  salida.bundle  [--index]
     python3 cli.py set    archivo.bundle  salida.bundle  -9165109095992080675 meshData.umaBones[8].scale.x 1.55
     python3 cli.py bones  archivo.bundle
@@ -48,21 +49,45 @@ def cmd_dump(p, out):
 def cmd_diff(pa, pb):
     oa = bc.open_bundle(pa, KEY)
     ob = bc.open_bundle(pb, KEY)
-    A = {str(o.path_id): (o, tt) for o, tt in bc.iter_objects(oa.env) if tt}
-    B = {str(o.path_id): (o, tt) for o, tt in bc.iter_objects(ob.env) if tt}
+    r = bc.compare_envs(oa.env, ob.env)
     n = 0
-    for pid in sorted(set(A) & set(B)):
-        o, ta = A[pid]
-        tb = B[pid][1]
-        nm = ta.get("m_Name") or bc.obj_name(o, ta)
-        ch = bc.deep_diff(ta, tb)
-        if not ch:
-            continue
-        print(f"\nPath ID {pid}  [{o.type.name}]  {nm}")
-        for c in ch:
-            n += 1
-            print(f"   {c['path']}: {c['a']}  ->  {c['b']}")
-    print(f"\ntotal campos distintos: {n}")
+    for c in r["cambios"]:
+        print(f"{c['pid']}  {c['path']}: {c['a']}  ->  {c['b']}")
+        n += 1
+    print(f"\ntotal campos distintos: {n} en {len(r['objetos_cambiados'])} objetos")
+    if r["borrados"]:
+        print(f"\nobjetos que están en el original y NO en el mod: {len(r['borrados'])}")
+        for b in r["borrados"]:
+            print(f"  - {b['pid']} [{b['type']}] {b['name']}")
+    if r["agregados"]:
+        print(f"\nobjetos nuevos del mod: {len(r['agregados'])}")
+        for b in r["agregados"]:
+            print(f"  + {b['pid']} [{b['type']}] {b['name']}")
+
+
+def cmd_replicar(pt, cj, out, modo="pid", borrar=False):
+    import json as _j
+    op = bc.open_bundle(pt, KEY)
+    datos = _j.load(open(cj, encoding="utf-8"))
+    reglas = datos.get("reglas") or datos
+    tgt = open(pt, "rb").read()
+    ok, log = bc.apply_rules(op.env, reglas, match=modo)
+    for l in log:
+        print(" ·", l)
+    if borrar and datos.get("borrados"):
+        nb, log2 = bc.delete_objects(op.env, [b["pid"] for b in datos["borrados"]])
+        for l in log2:
+            print(" ·", l)
+    if not ok:
+        sys.exit("no se aplicó ningún cambio (prueba --name)")
+    data = bc.save_bundle(op.env, "original")
+    data, note = bc.force_header_from(data, tgt)
+    if note:
+        print(" ·", note)
+    open(out, "wb").write(data)
+    chk = bc.open_bundle(out, KEY)
+    print(f"escrito {out} ({len(data)} bytes) · "
+          f"{len({str(o.path_id) for o, tt in bc.iter_objects(chk.env) if tt})} objetos")
 
 
 def cmd_convert(pm, pt, out, usar_indice):
@@ -117,6 +142,9 @@ if __name__ == "__main__":
         cmd_convert(a[1], a[2], a[3] if len(a) > 3 else "convertido.bundle", "--index" in a)
     elif c == "set":
         cmd_set(a[1], a[2], a[3], a[4], a[5])
+    elif c == "replicar":
+        cmd_replicar(a[1], a[2], a[3] if len(a) > 3 else "replicado.bundle",
+                     "name" if "--name" in a else "pid", "--borrar" in a)
     elif c == "bones":
         cmd_bones(a[1])
     else:
