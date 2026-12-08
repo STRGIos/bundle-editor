@@ -20,6 +20,8 @@ Variables de entorno:
   UNITYCN_KEY  clave de 16 caracteres para bundles cifrados de verdad.
   MAX_MB       tamaño máximo de subida (por defecto 300)
 """
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -28,7 +30,7 @@ import shutil
 import time
 import uuid
 
-from flask import Flask, Response, jsonify, request, send_file
+from flask import Flask, Response, jsonify, redirect, request, send_file
 
 import bundlecore as bc
 
@@ -40,16 +42,93 @@ os.makedirs(UP, exist_ok=True)
 KEYS = [k.strip() for k in os.environ.get("ACCESS_KEYS", "").split(",") if k.strip()]
 KEY = os.environ.get("UNITYCN_KEY", "").strip()
 
+# Firma de la cookie de sesión. Si no defines SECRET_KEY, se deriva de las claves
+# de acceso (así la sesión sigue valiendo después de cada reinicio del servicio).
+SECRET = os.environ.get("SECRET_KEY", "").strip() or "|".join(sorted(KEYS)) or "abierto"
+COOKIE = "bs_auth"
+COOKIE_MAX = 60 * 60 * 24 * 30  # 30 días
+PUBLIC = {"/login", "/logout", "/favicon.ico", "/robots.txt"}
+
+FALLOS = {}  # ip -> [nº de intentos, hora del primero]
+
+
+def firma():
+    return hmac.new(SECRET.encode(), b"bundle-studio-v1", hashlib.sha256).hexdigest()
+
+
+def clave_valida(k):
+    k = (k or "").strip()
+    if not k:
+        return False
+    for real in KEYS:
+        if hmac.compare_digest(k, real):
+            return True
+    return False
+
+
+def autenticado():
+    ck = request.cookies.get(COOKIE) or ""
+    if ck and hmac.compare_digest(ck, firma()):
+        return True
+    # para cli.py / curl: cabecera X-Key, o ?key= / form key
+    got = request.headers.get("X-Key") or request.args.get("key") or ""
+    if clave_valida(got):
+        return True
+    if request.method == "POST" and request.form:
+        if clave_valida(request.form.get("key") or ""):
+            return True
+    return False
+
+
+def _ip():
+    return (request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            or request.remote_addr or "?")
+
 
 # ---------------------------------------------------------------- helpers
 @app.before_request
 def guard():
-    if not KEYS or not request.path.startswith("/api/"):
+    if not KEYS:
         return None
-    got = request.headers.get("X-Key") or request.form.get("key") or ""
-    if got not in KEYS:
+    if request.path in PUBLIC:
+        return None
+    if autenticado():
+        return None
+    if request.path.startswith("/api/"):
         return jsonify(error="Clave incorrecta o falta la clave de acceso."), 401
-    return None
+    return Response(pagina_login(), 401, mimetype="text/html")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if not KEYS:
+        return redirect("/")
+    err = ""
+    if request.method == "POST":
+        ip = _ip()
+        n, t0 = FALLOS.get(ip, [0, time.time()])
+        if time.time() - t0 > 900:
+            n, t0 = 0, time.time()
+        if n >= 12:
+            err = "Demasiados intentos. Espera 15 minutos."
+        elif clave_valida(request.form.get("k")):
+            FALLOS.pop(ip, None)
+            r = redirect("/")
+            r.set_cookie(COOKIE, firma(), max_age=COOKIE_MAX, httponly=True,
+                         samesite="Lax", secure=request.is_secure)
+            return r
+        else:
+            FALLOS[ip] = [n + 1, t0]
+            time.sleep(0.7)
+            err = "Clave incorrecta."
+    return Response(pagina_login(err), 401 if err else 200, mimetype="text/html")
+
+
+@app.get("/logout")
+def logout():
+    r = redirect("/login" if KEYS else "/")
+    r.delete_cookie(COOKIE)
+    return r
 
 
 @app.errorhandler(413)
@@ -537,13 +616,61 @@ GUIA = [
         "Un archivo con 0 objetos no hace nada: compruébalo antes de meterlo al juego.",
         "Prueba con cuenta secundaria y guarda copia del original.",
     ]),
+    ("8. Ponerle clave a tu web (que solo entres tú)", [
+        "En Render, entra a tu servicio bundle-studio → pestaña Environment.",
+        "Add Environment Variable → Key: ACCESS_KEYS · Value: la clave que quieras (12+ caracteres).",
+        "Save Changes: Render vuelve a desplegar solo en 1 o 2 minutos.",
+        "Al entrar te saldrá la pantalla 'Acceso privado'. Escribes la clave y ya está; dura 30 días.",
+        "Arriba a la derecha tienes 'Salir 🔒' para cerrar la sesión en un móvil o PC prestado.",
+        "Ojo: esta clave NO es la de UnityCN (la de 16 caracteres). Son dos cosas distintas.",
+    ]),
 ]
 
 
 # ---------------------------------------------------------------- UI
+LOGIN_TPL = r"""<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bundle Studio · acceso</title>
+<style>
+:root{--bg:#0f1115;--panel:#181b21;--line:#2a2f38;--tx:#e9ecf2;--mut:#8d95a4;--ac:#5cc8ff;--bad:#ff6b6b}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+background:var(--bg);color:var(--tx);font:15px/1.55 system-ui,-apple-system,sans-serif;padding:20px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px;width:100%;max-width:360px}
+h1{font-size:19px;margin:0 0 4px}
+p.s{color:var(--mut);font-size:13px;margin:0 0 18px}
+label{display:block;font-size:13px;color:var(--mut);margin:0 0 6px}
+input{width:100%;font:inherit;color:var(--tx);background:var(--bg);border:1px solid var(--line);
+border-radius:9px;padding:11px;letter-spacing:.5px}
+input:focus{outline:0;border-color:var(--ac)}
+button{width:100%;margin-top:14px;background:var(--ac);color:#06202e;border:0;font-weight:700;
+font-size:15px;padding:12px;border-radius:9px;cursor:pointer}
+.e{color:var(--bad);font-size:13px;margin:12px 0 0}
+</style></head><body>
+<form class="card" method="post" action="/login">
+  <h1>Bundle Studio</h1>
+  <p class="s">Acceso privado. Escribe tu clave para entrar.</p>
+  <label>Clave</label>
+  <input type="password" name="k" autofocus autocomplete="current-password" placeholder="••••••••">
+  <button type="submit">Entrar</button>
+  __ERR__
+</form></body></html>"""
+
+
+def pagina_login(err=""):
+    bloque = f'<p class="e">{err}</p>' if err else ""
+    return LOGIN_TPL.replace("__ERR__", bloque)
+
+
+LINK_SALIR = ('<a href="/logout" style="float:right;font-size:12.5px;color:#8d95a4;'
+              'text-decoration:none;border:1px solid #2a2f38;border-radius:8px;'
+              'padding:5px 10px">Salir 🔒</a>')
+
+
 @app.get("/")
 def home():
-    return Response(PAGE, mimetype="text/html")
+    return Response(PAGE.replace("<!--SALIR-->", LINK_SALIR if KEYS else ""), mimetype="text/html")
 
 
 PAGE = r"""<!doctype html>
@@ -582,7 +709,7 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--ac);font-size:13px}
 .hint{font-size:12.5px;color:var(--mut);margin-top:6px}
 </style></head><body>
 
-<h1>Bundle Studio</h1>
+<!--SALIR--><h1>Bundle Studio</h1>
 <p class="s">Editor de bundles UnityFS: escanear · volcar · comparar · convertir · editar huesos</p>
 
 <div class="tabs">
@@ -648,7 +775,8 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--ac);font-size:13px}
 <!-- CLAVE -->
 <section id="s-key">
   <h2>6 · Clave UnityCN (solo si el bundle está cifrado de verdad)</h2>
-  <p class="hint">Si al escanear sale "está cifrado de verdad", necesitas la clave de 16 caracteres.
+  <p class="hint">Esta clave <b>no</b> es la de acceso a la web. Esta es la de 16 caracteres del juego,
+  y solo hace falta si al escanear sale "está cifrado de verdad".</p>
   Puedes sacarla del global-metadata.dat del juego.</p>
   <label>Clave (16 caracteres)</label><input type="text" id="key-in" maxlength="16">
   <button class="act" id="key-go">Guardar clave</button>
