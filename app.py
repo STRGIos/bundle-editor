@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+"""
+Bundle Studio — editor web de bundles UnityFS.
+
+Qué hace:
+  · Abre bundles UnityFS (assetindexer, .bundle, cualquiera con firma UnityFS).
+  · Detecta y limpia la bandera de cifrado UnityCN mal puesta (causa nº1 de
+    "el mod no hace nada").
+  · Vuelca todo el contenido a JSON (dumps).
+  · Compara original contra modificado campo por campo y escribe el informe
+    (.txt y .json) con Path ID + campo + valor antes/después.
+  · Convierte un mod de una plataforma/versión a otra usando el bundle original
+    de destino como molde (nombre, versión de Unity, bandera, índice).
+  · Edita valores a mano y huesos (hitbox) con lista de huesos.
+
+Variables de entorno:
+  PORT         puerto (por defecto 5000)
+  WORK_DIR     carpeta de trabajo (por defecto /tmp/bundle-work)
+  ACCESS_KEYS  claves separadas por coma. Vacío = sin contraseña.
+  UNITYCN_KEY  clave de 16 caracteres para bundles cifrados de verdad.
+  MAX_MB       tamaño máximo de subida (por defecto 300)
+"""
+import io
+import json
+import os
+import re
+import shutil
+import time
+import uuid
+
+from flask import Flask, Response, jsonify, request, send_file
+
+import bundlecore as bc
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_MB", "300")) * 1024 ** 2
+UP = os.environ.get("WORK_DIR", "/tmp/bundle-work")
+os.makedirs(UP, exist_ok=True)
+
+KEYS = [k.strip() for k in os.environ.get("ACCESS_KEYS", "").split(",") if k.strip()]
+KEY = os.environ.get("UNITYCN_KEY", "").strip()
+
+
+# ---------------------------------------------------------------- helpers
+@app.before_request
+def guard():
+    if not KEYS or not request.path.startswith("/api/"):
+        return None
+    got = request.headers.get("X-Key") or request.form.get("key") or ""
+    if got not in KEYS:
+        return jsonify(error="Clave incorrecta o falta la clave de acceso."), 401
+    return None
+
+
+@app.errorhandler(413)
+def too_big(_):
+    return jsonify(error="El archivo es demasiado grande. Sube MAX_MB."), 413
+
+
+def cleanup(max_age=7200):
+    now = time.time()
+    try:
+        for d in os.listdir(UP):
+            p = os.path.join(UP, d)
+            if os.path.isdir(p) and now - os.path.getmtime(p) > max_age:
+                shutil.rmtree(p, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def safe_name(raw):
+    n = os.path.basename((raw or "").replace("\\", "/")) or "archivo.bin"
+    return re.sub(r"[\x00-\x1f]", "", n)
+
+
+def job_dir(job):
+    if not re.fullmatch(r"[a-z0-9\-]{6,40}", job or ""):
+        raise ValueError("id inválido")
+    d = os.path.join(UP, job)
+    if not os.path.isdir(d):
+        raise ValueError("sesión no encontrada (vuelve a subir el archivo)")
+    return d
+
+
+def new_job(prefix="job"):
+    cleanup()
+    j = f"{prefix}-{uuid.uuid4().hex[:16]}"
+    d = os.path.join(UP, j)
+    os.makedirs(d, exist_ok=True)
+    return j, d
+
+
+def read_name(d):
+    try:
+        return open(os.path.join(d, "name.txt"), encoding="utf-8").read().strip()
+    except Exception:
+        return "bundle.bin"
+
+
+def download(data: bytes, name: str, log=None, extra=None):
+    resp = send_file(io.BytesIO(data), as_attachment=True, download_name=name,
+                     mimetype="application/octet-stream")
+    resp.headers["X-Filename"] = name
+    if log:
+        resp.headers["X-Log"] = json.dumps(log, ensure_ascii=True)
+    for k, v in (extra or {}).items():
+        resp.headers[k] = v
+    resp.headers["Access-Control-Expose-Headers"] = "X-Filename, X-Log, " + ", ".join((extra or {}).keys())
+    return resp
+
+
+# ---------------------------------------------------------------- informe
+def build_report(res, a_name, b_name):
+    L = []
+    L.append("=" * 78)
+    L.append("INFORME DE COMPARACIÓN")
+    L.append("=" * 78)
+    L.append(f"Original   : {a_name}  ({res['a']['size']} bytes)")
+    L.append(f"Modificado : {b_name}  ({res['b']['size']} bytes)")
+    L.append("")
+    for tag, k in (("ORIGINAL", "a"), ("MODIFICADO", "b")):
+        f = res[k]
+        L.append(f"[{tag}]")
+        L.append(f"   Unity       : {f['unity_revision']}")
+        L.append(f"   Formato     : v{f['format']}")
+        L.append(f"   Flags       : 0x{f['flags']:X}")
+        L.append(f"   Cifrado     : {'sí (UnityCN real)' if f['encrypted'] else 'no'}")
+        if f["fake_flag"]:
+            L.append("   Aviso       : traía la bandera de cifrado puesta sin estarlo (se limpió)")
+        L.append(f"   Objetos     : {f['objetos']}")
+        L.append("")
+    cambios = res["cambios"]
+    L.append("-" * 78)
+    L.append(f"CAMBIOS REALES: {len(cambios)} campo(s) en {len(res['objetos_cambiados'])} objeto(s)")
+    L.append("-" * 78)
+    if not cambios:
+        L.append("No hay diferencias de contenido. Los dos archivos son iguales por dentro.")
+    por_obj = {}
+    for c in cambios:
+        por_obj.setdefault(c["pid"], {"name": c["name"], "type": c["type"], "campos": []})
+        por_obj[c["pid"]]["campos"].append(c)
+    for pid, info in por_obj.items():
+        L.append("")
+        L.append(f"### Path ID {pid}   [{info['type']}]   {info['name'] or '(sin nombre)'}")
+        for c in info["campos"]:
+            L.append(f"     {c['path']}")
+            L.append(f"         antes  : {c['a']}")
+            L.append(f"         después: {c['b']}")
+    L.append("")
+    L.append("-" * 78)
+    L.append("LISTA CORTA (para copiar/pegar)")
+    L.append("-" * 78)
+    for c in cambios:
+        L.append(f"{c['pid']} | {c['path']} | {c['a']} -> {c['b']}")
+    L.append("")
+    L.append("-" * 78)
+    L.append("CÓMO REPLICARLO")
+    L.append("-" * 78)
+    L.append("1) Abre el archivo LIMPIO (el original de tu build).")
+    L.append("2) Para cada línea de la lista de arriba: busca ese Path ID y cambia")
+    L.append("   ese campo por el valor 'después'.")
+    L.append("3) Guarda el bundle y comprueba que NO quede la bandera de cifrado")
+    L.append("   puesta (this app ya la quita sola).")
+    L.append("4) Deja el archivo con el NOMBRE exacto del original de tu build.")
+    L.append("")
+    return "\n".join(L)
+
+
+# ---------------------------------------------------------------- API
+@app.post("/api/scan")
+def api_scan():
+    f = request.files.get("file")
+    if not f:
+        return jsonify(error="Falta el archivo"), 400
+    name = safe_name(f.filename)
+    job, d = new_job("scan")
+    p = os.path.join(d, "src.bin")
+    f.save(p)
+    open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(name)
+    try:
+        op = bc.open_bundle(p, KEY, name)
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error=str(e)), 400
+    objs = bc.list_objects(op.env)
+    info = dict(op.info)
+    info["objetos"] = len(objs)
+    info["nombre"] = name
+    info["cifrado"] = info["encrypted"]
+    info["bandera_falsa"] = info["fake_flag"]
+    info["sigs"] = bool(read_sigs(p))
+    return jsonify(id=job, info=info, objects=objs, note=info["note"])
+
+
+def read_sigs(path):
+    try:
+        return bc.crypto_sigs(open(path, "rb").read())
+    except Exception:
+        return None
+
+
+@app.get("/api/raw/<job>")
+def api_raw(job):
+    d = job_dir(job)
+    return download(open(os.path.join(d, "src.bin"), "rb").read(), read_name(d))
+
+
+@app.post("/api/dump")
+def api_dump():
+    f = request.files.get("file")
+    job = request.form.get("id")
+    try:
+        if f:
+            j, d = new_job("dump")
+            p = os.path.join(d, "src.bin")
+            f.save(p)
+            name = safe_name(f.filename)
+            open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(name)
+        else:
+            d = job_dir(job)
+            p = os.path.join(d, "src.bin")
+            name = read_name(d)
+        op = bc.open_bundle(p, KEY, name)
+    except Exception as e:
+        return jsonify(error=str(e)), 400
+    data = {}
+    for o, tt in bc.iter_objects(op.env):
+        data[str(o.path_id)] = {"type": o.type.name, "name": bc.obj_name(o, tt),
+                                "typetree": tt}
+    out = {"archivo": name, "info": op.info, "objetos": data}
+    blob = json.dumps(out, ensure_ascii=False, indent=1, default=str).encode()
+    return download(blob, re.sub(r"\.[^.]+$", "", name) + ".dump.json")
+
+
+@app.post("/api/compare")
+def api_compare():
+    fa, fb = request.files.get("a"), request.files.get("b")
+    if not fa or not fb:
+        return jsonify(error="Faltan los dos archivos (original y modificado)"), 400
+    job, d = new_job("cmp")
+    pa, pb = os.path.join(d, "a.bin"), os.path.join(d, "b.bin")
+    fa.save(pa)
+    fb.save(pb)
+    na, nb = safe_name(fa.filename), safe_name(fb.filename)
+    try:
+        oa = bc.open_bundle(pa, KEY, na)
+        ob = bc.open_bundle(pb, KEY, nb)
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error=str(e)), 400
+
+    A = {str(o.path_id): (o, tt) for o, tt in bc.iter_objects(oa.env) if tt is not None}
+    B = {str(o.path_id): (o, tt) for o, tt in bc.iter_objects(ob.env) if tt is not None}
+    cambios = []
+    for pid in sorted(set(A) & set(B)):
+        oa_, ta = A[pid]
+        ob_, tb = B[pid]
+        nm = ta.get("m_Name") or bc.obj_name(oa_, ta)
+        for ch in bc.deep_diff(ta, tb):
+            cambios.append({"pid": pid, "name": nm, "type": oa_.type.name,
+                            "path": ch["path"], "a": ch["a"], "b": ch["b"]})
+    solo_a = sorted(set(A) - set(B))
+    solo_b = sorted(set(B) - set(A))
+    objetos = sorted({c["pid"] for c in cambios})
+
+    def finfo(op, name, n):
+        i = dict(op.info)
+        i["objetos"] = len(A) if op is oa else len(B)
+        i["nombre"] = name
+        return i
+
+    res = {"a": finfo(oa, na, 0), "b": finfo(ob, nb, 1), "cambios": cambios,
+           "objetos_cambiados": objetos, "solo_original": solo_a, "solo_mod": solo_b,
+           "id": job}
+    informe = build_report(res, na, nb)
+    res["informe"] = informe
+    reglas = [{"pid": c["pid"], "path": c["path"], "value": c["b"]} for c in cambios]
+    res["reglas"] = reglas
+    open(os.path.join(d, "informe.txt"), "w", encoding="utf-8").write(informe)
+    open(os.path.join(d, "cambios.json"), "w", encoding="utf-8").write(
+        json.dumps({"archivo_original": na, "archivo_modificado": nb,
+                    "cambios": cambios, "reglas": reglas}, ensure_ascii=False, indent=1))
+    res["descargas"] = {"txt": f"/api/file/{job}/informe.txt",
+                        "json": f"/api/file/{job}/cambios.json"}
+    return jsonify(res)
+
+
+@app.get("/api/file/<job>/<what>")
+def api_file(job, what):
+    d = job_dir(job)
+    if what not in ("informe.txt", "cambios.json"):
+        return jsonify(error="no existe"), 404
+    return download(open(os.path.join(d, what), "rb").read(), what)
+
+
+@app.post("/api/convert")
+def api_convert():
+    """Convierte un mod a otra plataforma/versión usando el original de destino."""
+    fm = request.files.get("mod")
+    ft = request.files.get("target")
+    if not fm or not ft:
+        return jsonify(error="Faltan el mod y el original del destino"), 400
+    job, d = new_job("cvt")
+    pm, pt = os.path.join(d, "mod.bin"), os.path.join(d, "target.bin")
+    fm.save(pm)
+    ft.save(pt)
+    nmod = safe_name(fm.filename)
+    ntgt = safe_name(ft.filename)
+    log = []
+    try:
+        om = bc.open_bundle(pm, KEY, nmod)
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error=f"El mod no se pudo abrir: {e}"), 400
+    log.append(f"Mod: {nmod} · {len(list(om.env.objects))} objetos")
+    if om.info["note"]:
+        log.append(om.info["note"])
+
+    tgt_buf = open(pt, "rb").read()
+    th = bc.read_header(tgt_buf)
+    if not th:
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error="El original de destino no es un UnityFS"), 400
+    log.append(f"Destino: {ntgt} · Unity {th['unity_revision']} · {len(tgt_buf)} bytes")
+
+    if request.form.get("index") == "1":
+        try:
+            with bc.silencio():
+                ot = bc.open_bundle(pt, KEY, ntgt)
+            n, l2 = bc.copy_index_from(om.env, ot.env)
+            log += l2
+            log.append(f"Índice igualado al destino: {n} objeto(s)")
+        except Exception as e:
+            log.append(f"aviso: no pude copiar el índice del destino ({e})")
+
+    out = bc.save_bundle(om.env, request.form.get("packer") or "original")
+    out, note = bc.force_header_from(out, tgt_buf)
+    if note:
+        log.append(note)
+    if request.form.get("size") == "1":
+        before = len(out)
+        out = bc.pad_to(out, len(tgt_buf))
+        if before < len(tgt_buf):
+            log.append(f"tamaño igualado al original de destino: {len(out)} bytes")
+        elif before > len(tgt_buf):
+            log.append(f"el resultado pesa {before} bytes y el destino {len(tgt_buf)}: "
+                       "no se recorta (rompería el archivo), se deja así")
+        else:
+            log.append(f"tamaño idéntico al destino: {len(out)} bytes")
+
+    name = ntgt
+    if request.form.get("rename") == "0":
+        name = nmod
+    out_name = os.path.join(d, "out.bin")
+    open(out_name, "wb").write(out)
+
+    # comprobación: el resultado tiene que abrir y conservar los objetos
+    try:
+        chk = bc.open_bundle(out_name, KEY, name)
+        n_obj = len(list(chk.env.objects))
+        log.append(f"comprobación: el archivo final abre correctamente · {n_obj} objetos")
+        if n_obj == 0:
+            log.append("✗ AVISO: el archivo final quedó vacío, no lo uses")
+    except Exception as e:
+        log.append(f"✗ AVISO: el archivo final no abre: {e}")
+
+    return download(out, name, log, {"X-Size": str(len(out))})
+
+
+@app.post("/api/patch")
+def api_patch():
+    f = request.files.get("file")
+    job = request.form.get("id")
+    try:
+        rules = json.loads(request.form.get("rules") or "[]")
+    except Exception:
+        return jsonify(error="Las reglas no son JSON válido"), 400
+    try:
+        if f:
+            j, d = new_job("pat")
+            p = os.path.join(d, "src.bin")
+            f.save(p)
+            name = safe_name(f.filename)
+            open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(name)
+        else:
+            d = job_dir(job)
+            p = os.path.join(d, "src.bin")
+            name = read_name(d)
+        op = bc.open_bundle(p, KEY, name)
+    except Exception as e:
+        return jsonify(error=str(e)), 400
+    if not rules:
+        return jsonify(error="No hay reglas para aplicar"), 400
+    ok, log = bc.apply_rules(op.env, rules)
+    if ok == 0:
+        return jsonify(error="Ninguna regla se pudo aplicar", log=log), 400
+    out = bc.save_bundle(op.env, request.form.get("packer") or "original")
+    log.append(f"{ok} cambio(s) aplicados")
+    return download(out, name, log)
+
+
+@app.post("/api/bones")
+def api_bones():
+    job = request.form.get("id")
+    f = request.files.get("file")
+    try:
+        if f:
+            j, d = new_job("bon")
+            p = os.path.join(d, "src.bin")
+            f.save(p)
+            open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(safe_name(f.filename))
+            job = j
+        else:
+            d = job_dir(job)
+            p = os.path.join(d, "src.bin")
+        op = bc.open_bundle(p, KEY, read_name(d))
+    except Exception as e:
+        return jsonify(error=str(e)), 400
+    return jsonify(id=job, meshes=bc.bone_list(op.env))
+
+
+@app.post("/api/bones/set")
+def api_bones_set():
+    """Aplica cambios de huesos (escala/posición) y devuelve el bundle."""
+    job = request.form.get("id")
+    try:
+        edits = json.loads(request.form.get("edits") or "[]")
+    except Exception:
+        return jsonify(error="edits no es JSON válido"), 400
+    try:
+        d = job_dir(job)
+        p = os.path.join(d, "src.bin")
+        name = read_name(d)
+        op = bc.open_bundle(p, KEY, name)
+    except Exception as e:
+        return jsonify(error=str(e)), 400
+    rules = []
+    for e in edits:
+        pid, bi = str(e["pid"]), int(e["i"])
+        for axis in ("scale", "position"):
+            for k, ax in enumerate("xyz"):
+                key = f"{axis}{ax}"
+                if key in e and e[key] not in (None, ""):
+                    rules.append({"pid": pid, "path": f"meshData.umaBones[{bi}].{axis}.{ax}",
+                                  "value": e[key]})
+    if not rules:
+        return jsonify(error="No hay valores que cambiar"), 400
+    ok, log = bc.apply_rules(op.env, rules)
+    out = bc.save_bundle(op.env, "original")
+    log.append(f"{ok} hueso(s) cambiados")
+    return download(out, name, log)
+
+
+@app.post("/api/key")
+def api_key():
+    global KEY
+    d = request.get_json(force=True, silent=True) or {}
+    k = (d.get("key") or "").strip()
+    if k and len(k) != 16:
+        return jsonify(error="La clave tiene que ser de 16 caracteres"), 400
+    KEY = k
+    return jsonify(ok=True, activa=bool(k))
+
+
+@app.post("/api/key/find")
+def api_key_find():
+    """Busca la clave UnityCN dentro del global-metadata.dat (o un volcado de memoria)."""
+    fb = request.files.get("bundle")
+    fm = request.files.get("metadata")
+    if not fb or not fm:
+        return jsonify(error="Faltan el bundle cifrado y el global-metadata.dat"), 400
+    job, d = new_job("key")
+    pb, pm = os.path.join(d, "b.bin"), os.path.join(d, "m.dat")
+    fb.save(pb)
+    fm.save(pm)
+    sigs = read_sigs(pb)
+    if not sigs:
+        return jsonify(error="Ese bundle no trae la bandera de cifrado: no hace falta clave"), 400
+    key_sig, data_sig = sigs
+    try:
+        found = bc.brute_force_key(pm, key_sig, data_sig)
+    except Exception as e:
+        return jsonify(error=f"No pude buscar la clave: {e}"), 400
+    if not found:
+        return jsonify(error="No apareció la clave en ese archivo. Prueba con otro "
+                             "global-metadata.dat o con un volcado de memoria del proceso."), 404
+    global KEY
+    KEY = found if isinstance(found, str) else found.decode()
+    return jsonify(ok=True, key=KEY)
+
+
+@app.get("/api/guide")
+def api_guide():
+    return jsonify(guia=GUIA)
+
+
+# ---------------------------------------------------------------- guía
+GUIA = [
+    ("1. Saca los archivos del juego", [
+        "Instala ZArchiver (o MT Manager) en el móvil.",
+        "Busca la carpeta de datos del juego: normalmente Android/data/…/files/… o la del OBB.",
+        "Dentro hay una carpeta de avatares con archivos llamados 'assetindexer.XXXX~3D'.",
+        "Copia SIEMPRE el original a otra carpeta antes de tocar nada: ese es tu respaldo.",
+    ]),
+    ("2. Mira qué archivo es (1 segundo)", [
+        "Entra en la pestaña Escanear y súbelo.",
+        "Arriba te dice: versión de Unity, formato, flags, si está cifrado y cuántos objetos tiene.",
+        "Si dice 'traía la bandera de cifrado puesta sin estarlo' ya sabes por qué tu mod no hacía nada.",
+        "Guarda el texto de la versión de Unity: tiene que coincidir con el de tu build.",
+    ]),
+    ("3. Compara el mod con el original", [
+        "Pestaña Comparar: sube el ORIGINAL de tu build y el MOD que quieres copiar.",
+        "Descarga el informe .txt: ahí sale cada Path ID, cada campo y el valor antes/después.",
+        "Si el informe dice 'no hay diferencias', ese mod no cambia nada por dentro.",
+    ]),
+    ("4. Convierte el mod a tu plataforma", [
+        "Pestaña Convertir: arriba el MOD, abajo el ORIGINAL de tu build (el de tu móvil).",
+        "Marca 'igualar el índice al destino' si el mod viene de otra plataforma.",
+        "Marca 'mismo tamaño' solo si el juego se queja; no hace falta normalmente.",
+        "Descarga: el archivo sale ya con el NOMBRE y la versión del original de tu build.",
+    ]),
+    ("5. Ponlo en el juego", [
+        "Renombra/copia el archivo descargado con el nombre exacto del original.",
+        "Reemplaza el original en su carpeta (sin dejar copias tipo 'archivo (1)').",
+        "Cierra el juego del todo (quítalo de recientes) y vuelve a entrar.",
+        "Si no cambia nada: vuelve a Escanear tu archivo final; si no abre o dice 0 objetos, no sirve.",
+    ]),
+    ("6. Ajustar hitbox / huesos", [
+        "Pestaña Huesos: carga el bundle y elige BaseBoneMale_Mesh o BaseBoneFemale_Mesh.",
+        "Cada hueso tiene posición, rotación y escala. La escala es lo que más se nota.",
+        "Sube la escala de los huesos del cuerpo (1.3 a 1.6 suele bastar) y descarga.",
+        "Cambia poco a poco: si exageras, el modelo se deforma y se ve raro.",
+    ]),
+    ("7. Reglas de oro para no perder tiempo", [
+        "Nunca edites sobre un archivo ya modificado: siempre desde el original limpio.",
+        "El nombre del archivo manda: si no se llama igual que el que espera tu build, no se carga.",
+        "Un archivo con 0 objetos no hace nada: compruébalo antes de meterlo al juego.",
+        "Prueba con cuenta secundaria y guarda copia del original.",
+    ]),
+]
+
+
+# ---------------------------------------------------------------- UI
+@app.get("/")
+def home():
+    return Response(PAGE, mimetype="text/html")
+
+
+PAGE = r"""<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bundle Studio</title>
+<style>
+:root{--bg:#0f1115;--panel:#181b21;--line:#2a2f38;--tx:#e9ecf2;--mut:#8d95a4;--ac:#5cc8ff;--ok:#3ddc84;--bad:#ff6b6b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.55 system-ui,-apple-system,sans-serif;padding:16px;max-width:860px;margin:auto}
+h1{font-size:21px;margin:6px 0 2px}
+p.s{color:var(--mut);margin:0 0 14px;font-size:13px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.tabs button{background:var(--panel);color:var(--mut);border:1px solid var(--line);padding:7px 12px;border-radius:9px;font-size:13px;cursor:pointer}
+.tabs button.on{background:var(--ac);color:#06202e;border-color:var(--ac);font-weight:600}
+section{display:none;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}
+section.on{display:block}
+h2{font-size:15px;margin:0 0 10px}
+label{display:block;font-size:13px;color:var(--mut);margin:10px 0 4px}
+input[type=file],input[type=text],input[type=number],textarea,select{width:100%;font:inherit;color:var(--tx);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px}
+textarea{min-height:90px;font-family:ui-monospace,monospace;font-size:12px}
+button.act{background:var(--ac);color:#06202e;border:0;font-weight:700;padding:10px 16px;border-radius:9px;cursor:pointer;margin-top:12px}
+button.act:disabled{opacity:.5}
+button.gh{background:transparent;color:var(--tx);border:1px solid var(--line);padding:8px 12px;border-radius:8px;cursor:pointer;margin:8px 6px 0 0}
+pre{background:#0b0d11;border:1px solid var(--line);border-radius:9px;padding:10px;overflow:auto;font-size:12px;max-height:420px;white-space:pre-wrap}
+.kv{display:grid;grid-template-columns:150px 1fr;gap:4px 10px;font-size:13px;margin:10px 0}
+.kv b{color:var(--mut);font-weight:500}
+.ok{color:var(--ok)}.bad{color:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:8px}
+th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mut);font-weight:500}
+.bone input{width:64px;padding:4px;font-size:12px}
+details{margin:8px 0}summary{cursor:pointer;color:var(--ac);font-size:13px}
+.guia h3{font-size:14px;margin:14px 0 6px;color:var(--ac)}
+.guia li{margin:3px 0;font-size:13.5px;color:#cfd5e0}
+.hint{font-size:12.5px;color:var(--mut);margin-top:6px}
+</style></head><body>
+
+<h1>Bundle Studio</h1>
+<p class="s">Editor de bundles UnityFS: escanear · volcar · comparar · convertir · editar huesos</p>
+
+<div class="tabs">
+  <button class="on" data-t="scan">Escanear</button>
+  <button data-t="cmp">Comparar</button>
+  <button data-t="cvt">Convertir</button>
+  <button data-t="bones">Huesos / hitbox</button>
+  <button data-t="edit">Editar valores</button>
+  <button data-t="key">Clave</button>
+  <button data-t="help">Guía</button>
+</div>
+
+<!-- ESCANEAR -->
+<section class="on" id="s-scan">
+  <h2>1 · Escanear un bundle</h2>
+  <label>Archivo</label>
+  <input type="file" id="scan-file">
+  <button class="act" id="scan-go">Escanear</button>
+  <div id="scan-out"></div>
+</section>
+
+<!-- COMPARAR -->
+<section id="s-cmp">
+  <h2>2 · Comparar original vs modificado</h2>
+  <label>Original (limpio)</label><input type="file" id="cmp-a">
+  <label>Modificado</label><input type="file" id="cmp-b">
+  <button class="act" id="cmp-go">Comparar</button>
+  <div id="cmp-out"></div>
+</section>
+
+<!-- CONVERTIR -->
+<section id="s-cvt">
+  <h2>3 · Convertir un mod a otra plataforma / versión</h2>
+  <p class="hint">El <b>original del destino</b> es el archivo original del build donde lo vas a usar
+  (misma plataforma y misma versión que tu juego). De ahí se copian el nombre y la versión de Unity.</p>
+  <label>Mod (el archivo que quieres llevar)</label><input type="file" id="cvt-mod">
+  <label>Original del destino (tu build)</label><input type="file" id="cvt-tgt">
+  <label><input type="checkbox" id="cvt-index" checked> Igualar el índice de assets al destino (recomendado si viene de otra plataforma)</label>
+  <label><input type="checkbox" id="cvt-size"> Igualar el tamaño en bytes al original del destino</label>
+  <label><input type="checkbox" id="cvt-rename" checked> Ponerle el nombre del original del destino</label>
+  <button class="act" id="cvt-go">Convertir y descargar</button>
+  <div id="cvt-out"></div>
+</section>
+
+<!-- HUESOS -->
+<section id="s-bones">
+  <h2>4 · Huesos / hitbox</h2>
+  <label>Bundle</label><input type="file" id="bn-file">
+  <button class="act" id="bn-go">Cargar huesos</button>
+  <div id="bn-out"></div>
+</section>
+
+<!-- EDITAR -->
+<section id="s-edit">
+  <h2>5 · Editar valores a mano</h2>
+  <label>Bundle</label><input type="file" id="ed-file">
+  <label>Reglas (JSON): [{"pid":"-9165…","path":"meshData.umaBones[8].scale.x","value":"1.5"}]</label>
+  <textarea id="ed-rules"></textarea>
+  <button class="act" id="ed-go">Aplicar y descargar</button>
+  <div id="ed-out"></div>
+</section>
+
+<!-- CLAVE -->
+<section id="s-key">
+  <h2>6 · Clave UnityCN (solo si el bundle está cifrado de verdad)</h2>
+  <p class="hint">Si al escanear sale "está cifrado de verdad", necesitas la clave de 16 caracteres.
+  Puedes sacarla del global-metadata.dat del juego.</p>
+  <label>Clave (16 caracteres)</label><input type="text" id="key-in" maxlength="16">
+  <button class="act" id="key-go">Guardar clave</button>
+  <hr style="border-color:#2a2f38;margin:16px 0">
+  <label>Bundle cifrado (para sacar la firma)</label><input type="file" id="key-b">
+  <label>global-metadata.dat del juego</label><input type="file" id="key-m">
+  <button class="act" id="key-find">Buscar la clave</button>
+  <div id="key-out"></div>
+</section>
+
+<!-- GUÍA -->
+<section id="s-help"><h2>Guía paso a paso</h2><div class="guia" id="guia"></div></section>
+
+<script>
+const $ = s => document.querySelector(s);
+const acc = localStorage.getItem('bskey') || '';
+function headers(){ return acc ? {'X-Key': acc} : {}; }
+function hdrsForm(fd){ if(acc) fd.append('key', acc); return fd; }
+document.querySelectorAll('.tabs button').forEach(b=>{
+  b.onclick=()=>{
+    document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
+    document.querySelectorAll('section').forEach(x=>x.classList.remove('on'));
+    b.classList.add('on'); $('#s-'+b.dataset.t).classList.add('on');
+  };
+});
+function fmt(k,v,cls){ return `<div><b>${k}</b></div><div class="${cls||''}">${v}</div>`; }
+function busy(btn,on,txt){ btn.disabled=on; if(on){btn.dataset.o=btn.textContent;btn.textContent=txt||'Trabajando…';} else btn.textContent=btn.dataset.o; }
+function saveBlob(resp, fallback){
+  const cd = resp.headers.get('Content-Disposition')||'';
+  let name = resp.headers.get('X-Filename');
+  if(!name){ const m=cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i); name = m? decodeURIComponent(m[1]) : fallback; }
+  return resp.blob().then(b=>{
+    const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.download=name;
+    document.body.appendChild(a); a.click(); a.remove();
+    return {name, size:b.size, log: (()=>{try{return JSON.parse(resp.headers.get('X-Log')||'[]')}catch(e){return []}})()};
+  });
+}
+
+// ---------- escanear
+$('#scan-go').onclick = async ()=>{
+  const f = $('#scan-file').files[0]; if(!f) return alert('Elige un archivo');
+  const btn=$('#scan-go'); busy(btn,true,'Escaneando…');
+  const fd = new FormData(); fd.append('file', f);
+  try{
+    const r = await fetch('/api/scan',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j = await r.json();
+    if(j.error){ $('#scan-out').innerHTML = `<pre class="bad">${j.error}</pre>`; return; }
+    const i=j.info;
+    let h = '<div class="kv">';
+    h += fmt('Nombre', i.nombre);
+    h += fmt('Tamaño', i.size+' bytes');
+    h += fmt('Unity', i.unity_revision+'  ('+i.unity_version+')');
+    h += fmt('Formato UnityFS', 'v'+i.format);
+    h += fmt('Flags', '0x'+i.flags.toString(16).toUpperCase());
+    h += fmt('Cifrado real', i.encrypted? '<span class="bad">sí</span>' : '<span class="ok">no</span>');
+    h += fmt('Bandera falsa', i.fake_flag? '<span class="bad">sí · se limpió</span>' : 'no');
+    h += fmt('Objetos', i.objetos + (i.objetos===0? ' <span class="bad">(vacío: este archivo no sirve)</span>':''));
+    h += '</div>';
+    if(i.note) h += `<pre>${i.note}</pre>`;
+    h += '<details><summary>Ver objetos ('+j.objects.length+')</summary><table><tr><th>Path ID</th><th>Tipo</th><th>Nombre</th></tr>';
+    j.objects.forEach(o=> h+=`<tr><td>${o.id}</td><td>${o.type}</td><td>${o.name||''}</td></tr>`);
+    h += '</table></details>';
+    h += `<button class="gh" onclick="dump('${j.id}')">Descargar dump JSON</button>`;
+    $('#scan-out').innerHTML = h;
+  }catch(e){ $('#scan-out').innerHTML = '<pre class="bad">'+e+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+async function dump(id){
+  const fd = new FormData(); fd.append('id', id);
+  const r = await fetch('/api/dump',{method:'POST',body:hdrsForm(fd),headers:headers()});
+  if(!r.ok){ alert((await r.json()).error||'error'); return; }
+  const o = await saveBlob(r,'dump.json'); alert('Descargado: '+o.name);
+}
+
+// ---------- comparar
+$('#cmp-go').onclick = async ()=>{
+  const a=$('#cmp-a').files[0], b=$('#cmp-b').files[0];
+  if(!a||!b) return alert('Elige los dos archivos');
+  const btn=$('#cmp-go'); busy(btn,true,'Comparando…');
+  const fd=new FormData(); fd.append('a',a); fd.append('b',b);
+  try{
+    const r=await fetch('/api/compare',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j=await r.json();
+    if(j.error){ $('#cmp-out').innerHTML=`<pre class="bad">${j.error}</pre>`; return; }
+    let h = `<div class="kv">
+      ${fmt('Campos distintos', j.cambios.length)}
+      ${fmt('Objetos tocados', j.objetos_cambiados.length)}
+      ${fmt('Solo en original', j.solo_original.length)}
+      ${fmt('Solo en el mod', j.solo_mod.length)}</div>`;
+    h += `<button class="gh" onclick="dl('${j.id}','informe.txt')">Descargar informe .txt</button>`;
+    h += `<button class="gh" onclick="dl('${j.id}','cambios.json')">Descargar .json</button>`;
+    h += '<pre>'+j.informe.replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))+'</pre>';
+    $('#cmp-out').innerHTML=h;
+  }catch(e){ $('#cmp-out').innerHTML='<pre class="bad">'+e+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+async function dl(id,what){
+  const r=await fetch('/api/file/'+id+'/'+what,{headers:headers()});
+  if(!r.ok){ alert('no disponible'); return; }
+  await saveBlob(r,what);
+}
+
+// ---------- convertir
+$('#cvt-go').onclick = async ()=>{
+  const m=$('#cvt-mod').files[0], t=$('#cvt-tgt').files[0];
+  if(!m||!t) return alert('Elige el mod y el original del destino');
+  const btn=$('#cvt-go'); busy(btn,true,'Convirtiendo…');
+  const fd=new FormData();
+  fd.append('mod',m); fd.append('target',t);
+  fd.append('index', $('#cvt-index').checked?'1':'0');
+  fd.append('size', $('#cvt-size').checked?'1':'0');
+  fd.append('rename', $('#cvt-rename').checked?'1':'0');
+  try{
+    const r=await fetch('/api/convert',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    if(!r.ok){ const j=await r.json(); $('#cvt-out').innerHTML=`<pre class="bad">${j.error}</pre>`; return; }
+    const o=await saveBlob(r,'convertido.bin');
+    $('#cvt-out').innerHTML = `<pre class="ok">Listo: ${o.name} (${o.size} bytes)
+
+`+o.log.join('\n')+'</pre>';
+  }catch(e){ $('#cvt-out').innerHTML='<pre class="bad">'+e+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+// ---------- huesos
+let lastBones=null;
+$('#bn-go').onclick = async ()=>{
+  const f=$('#bn-file').files[0]; if(!f) return alert('Elige un archivo');
+  const btn=$('#bn-go'); busy(btn,true,'Leyendo…');
+  const fd=new FormData(); fd.append('file',f);
+  try{
+    const r=await fetch('/api/bones',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j=await r.json();
+    if(j.error){ $('#bn-out').innerHTML=`<pre class="bad">${j.error}</pre>`; return; }
+    lastBones=j;
+    let h='';
+    if(!j.meshes.length) h='<pre>Este bundle no tiene mallas de huesos (meshData).</pre>';
+    j.meshes.forEach((m,mi)=>{
+      h += `<details ${mi===0?'open':''}><summary>${m.name} · ${m.bones.length} huesos (Path ID ${m.pid})</summary>
+      <table class="bone"><tr><th>#</th><th>Hueso</th><th>Escala x,y,z</th><th>Pos x,y,z</th></tr>`;
+      m.bones.forEach(b=>{
+        h += `<tr><td>${b.i}</td><td>${b.name}</td>
+        <td><input data-mi="${mi}" data-b="${b.i}" data-k="scalex" value="${b.scale[0]}">
+            <input data-mi="${mi}" data-b="${b.i}" data-k="scaley" value="${b.scale[1]}">
+            <input data-mi="${mi}" data-b="${b.i}" data-k="scalez" value="${b.scale[2]}"></td>
+        <td><input data-mi="${mi}" data-b="${b.i}" data-k="positionx" value="${b.pos[0]}">
+            <input data-mi="${mi}" data-b="${b.i}" data-k="positiony" value="${b.pos[1]}">
+            <input data-mi="${mi}" data-b="${b.i}" data-k="positionz" value="${b.pos[2]}"></td></tr>`;
+      });
+      h += '</table></details>';
+    });
+    h += `<button class="act" id="bn-save">Guardar cambios y descargar</button>`;
+    $('#bn-out').innerHTML=h;
+    $('#bn-save').onclick=saveBones;
+  }catch(e){ $('#bn-out').innerHTML='<pre class="bad">'+e+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+async function saveBones(){
+  const edits={};
+  document.querySelectorAll('#bn-out input').forEach(inp=>{
+    const mi=+inp.dataset.mi, bi=+inp.dataset.b, k=inp.dataset.k;
+    const orig = lastBones.meshes[mi].bones.find(b=>b.i===bi);
+    const axis=k.startsWith('scale')?'scale':'pos';
+    const idx='xyz'.indexOf(k.slice(-1));
+    const before = axis==='scale'? orig.scale[idx] : orig.pos[idx];
+    if(Math.abs(parseFloat(inp.value)-before)>1e-7){
+      const key = k.replace('position','position').replace('scale','scale');
+      edits[mi+'|'+bi] = edits[mi+'|'+bi] || {pid:lastBones.meshes[mi].pid, i:bi};
+      edits[mi+'|'+bi][key]=inp.value;
+    }
+  });
+  const list=Object.values(edits);
+  if(!list.length) return alert('No cambiaste ningún valor');
+  const fd=new FormData(); fd.append('id',lastBones.id); fd.append('edits',JSON.stringify(list));
+  const btn=$('#bn-save'); busy(btn,true,'Guardando…');
+  try{
+    const r=await fetch('/api/bones/set',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    if(!r.ok){ alert((await r.json()).error||'error'); return; }
+    const o=await saveBlob(r,'huesos.bin');
+    alert('Descargado: '+o.name);
+  } finally { busy(btn,false); }
+}
+
+// ---------- editar
+$('#ed-go').onclick = async ()=>{
+  const f=$('#ed-file').files[0]; if(!f) return alert('Elige un archivo');
+  let rules; try{ rules=JSON.parse($('#ed-rules').value||'[]'); }catch(e){ return alert('JSON inválido'); }
+  const fd=new FormData(); fd.append('file',f); fd.append('rules',JSON.stringify(rules));
+  const btn=$('#ed-go'); busy(btn,true,'Aplicando…');
+  try{
+    const r=await fetch('/api/patch',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    if(!r.ok){ const j=await r.json(); $('#ed-out').innerHTML=`<pre class="bad">${(j.log||[j.error]).join('\n')}</pre>`; return; }
+    const o=await saveBlob(r,'editado.bin');
+    $('#ed-out').innerHTML='<pre class="ok">'+o.log.join('\n')+'</pre>';
+  }catch(e){ $('#ed-out').innerHTML='<pre class="bad">'+e+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+// ---------- clave
+$('#key-go').onclick = async ()=>{
+  const v=$('#key-in').value.trim();
+  const r=await fetch('/api/key',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({key:v})});
+  const j=await r.json();
+  $('#key-out').innerHTML = j.error? `<pre class="bad">${j.error}</pre>` :
+    `<pre class="ok">Clave ${j.activa?'guardada':'borrada'}.</pre>`;
+};
+$('#key-find').onclick = async ()=>{
+  const b=$('#key-b').files[0], m=$('#key-m').files[0];
+  if(!b||!m) return alert('Elige el bundle cifrado y el global-metadata.dat');
+  const fd=new FormData(); fd.append('bundle',b); fd.append('metadata',m);
+  const btn=$('#key-find'); busy(btn,true,'Buscando…');
+  try{
+    const r=await fetch('/api/key/find',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j=await r.json();
+    $('#key-out').innerHTML = j.error? `<pre class="bad">${j.error}</pre>` :
+      `<pre class="ok">Clave encontrada: ${j.key}</pre>`;
+  }catch(e){ $('#key-out').innerHTML='<pre class="bad">'+e+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+// ---------- guía
+fetch('/api/guide').then(r=>r.json()).then(j=>{
+  let h='';
+  j.guia.forEach(([t,l])=>{ h+=`<h3>${t}</h3><ul>`; l.forEach(x=>h+=`<li>${x}</li>`); h+='</ul>'; });
+  $('#guia').innerHTML=h;
+});
+</script></body></html>"""
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))

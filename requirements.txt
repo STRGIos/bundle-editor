@@ -1,0 +1,5 @@
+Flask>=3.0
+UnityPy>=1.25.4
+pycryptodome>=3.19
+lz4>=4.3
+gunicorn>=21.2
