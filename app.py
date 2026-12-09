@@ -791,39 +791,101 @@ def api_bones_set():
 
 # ---------------------------------------------------------------- antena
 def _antena_files():
+    """Archivos subidos, con la clave UnityCN de la pestaña «Clave» ya puesta."""
+    an.poner_clave(KEY)
     fs = request.files.getlist("file") or request.files.getlist("files")
     return [f for f in fs if f and f.filename]
+
+
+def _flag(nombre):
+    v = str(request.form.get(nombre) or "").strip().lower()
+    return v in ("1", "true", "si", "sí", "yes", "on", "si")
+
+
+def _perfil_form():
+    try:
+        return json.loads(request.form.get("perfil") or "{}") or {}
+    except Exception:
+        return None
+
+
+def _clave_antena():
+    """Pasa a antena la misma clave UnityCN que se usa en el resto de la app.
+
+    Sin esto, un bundle cifrado de verdad se quedaba en «no pude descomprimir»
+    aunque tuvieras la clave puesta en la pestaña Clave.
+    """
+    an.poner_clave(request.form.get("clave") or KEY or "")
 
 
 @app.post("/api/antena/scan")
 def api_antena_scan():
     """Radiografía de uno o varios avatares: matrices de bindPoses y su estado."""
+    _clave_antena()
     fs = _antena_files()
     if not fs:
         return jsonify(error="Sube al menos un archivo"), 400
+    profundo = _flag("profundo")
     salida = []
-    tot = {"archivos": 0, "con_matrices": 0, "arrays": 0, "matrices": 0, "e33_1": 0, "e33_100": 0}
+    tot = {"archivos": 0, "con_matrices": 0, "arrays": 0, "matrices": 0,
+           "e33_1": 0, "e33_100": 0, "e33_otros": 0, "profundos": 0}
     for f in fs:
         nombre = safe_name(f.filename)
         raw = f.read()
         item = {"nombre": nombre, "peso": len(raw)}
         try:
-            a = an.analizar(raw)
-            item.update(ok=True, bundle=a["bundle"], mallas=a["mallas"], totales=a["totales"])
+            a = an.analizar(raw, profundo=profundo)
+            item.update(ok=True, bundle=a["bundle"], mallas=a["mallas"],
+                        totales=a["totales"], aviso=a.get("aviso", ""))
             tot["archivos"] += 1
             if a["totales"]["matrices"]:
                 tot["con_matrices"] += 1
-            for k in ("arrays", "matrices", "e33_1", "e33_100"):
-                tot[k] += a["totales"][k]
+            for k in ("arrays", "matrices", "e33_1", "e33_100", "e33_otros"):
+                tot[k] += a["totales"].get(k, 0)
+            tot["profundos"] += a["totales"].get("matrices_profundas", 0)
         except Exception as e:
-            item.update(ok=False, error=str(e))
+            item.update(ok=False, error=str(e), diag=an.diagnostico(raw))
         salida.append(item)
-    return jsonify(archivos=salida, totales=tot)
+    return jsonify(archivos=salida, totales=tot, profundo=profundo)
+
+
+@app.post("/api/antena/dump")
+def api_antena_dump():
+    """Descarga el volcado en texto de cada archivo (cabecera, bloques, objetos,
+    matrices, reglas). Un .txt si subes uno; un ZIP si subes varios."""
+    _clave_antena()
+    fs = _antena_files()
+    if not fs:
+        return jsonify(error="Sube al menos un archivo"), 400
+    profundo = _flag("profundo")
+    perfil = _perfil_form()
+    if perfil is None:
+        return jsonify(error="Las reglas por archivo no son JSON válido"), 400
+    salidas, log = [], []
+    for f in fs:
+        nombre = safe_name(f.filename)
+        raw = f.read()
+        reglas = None
+        if perfil:
+            v, m, pf = an.regla_para(nombre, perfil)
+            reglas = {"archivo": nombre, "valor_e33": v, "modo": m, "profundo": pf}
+        try:
+            txt = an.dump(raw, nombre, reglas=reglas, profundo=profundo)
+        except Exception as e:  # noqa: BLE001
+            txt = ("DUMP ANTENA\n" + "=" * 72 + "\nArchivo: " + nombre +
+                   "\n\nNo se pudo volcar:\n" + str(e) + "\n")
+        base = os.path.splitext(nombre)[0] or "bundle"
+        salidas.append((base + "_dump.txt", txt.encode("utf-8")))
+        log.append("%s: dump de %d bytes" % (nombre, len(txt.encode("utf-8"))))
+    if len(salidas) == 1:
+        return download(salidas[0][1], salidas[0][0], log)
+    return download(an.zip_de(salidas), "dumps-antena.zip", log)
 
 
 @app.post("/api/antena/apply")
 def api_antena_apply():
     """Pone e33 = valor en las matrices de bindPoses y devuelve el bundle (o un zip)."""
+    _clave_antena()
     fs = _antena_files()
     if not fs:
         return jsonify(error="Sube al menos un archivo"), 400
@@ -834,29 +896,35 @@ def api_antena_apply():
     modo = request.form.get("modo") or "uno"
     if modo not in ("uno", "todas"):
         modo = "uno"
-    try:
-        perfil = json.loads(request.form.get("perfil") or "{}") or {}
-    except Exception:
+    profundo = _flag("profundo")
+    perfil = _perfil_form()
+    if perfil is None:
         return jsonify(error="Las reglas por archivo no son JSON válido"), 400
 
     log, detalle, salidas = [], [], []
     for f in fs:
         nombre = safe_name(f.filename)
-        v, m = an.regla_para(nombre, perfil) if perfil else (valor, modo)
+        v, m, pf = an.regla_para(nombre, perfil) if perfil else (valor, modo, profundo)
         raw = f.read()
         try:
-            data, cambios, resumen = an.aplicar(raw, v, m)
+            data, cambios, resumen = an.aplicar(raw, v, m, pf)
         except an.AntenaError as e:
-            log.append(f"{nombre}: {e}")
+            log.append("%s: %s" % (nombre, e))
             detalle.append({"nombre": nombre, "ok": False, "motivo": str(e)})
             continue
-        ver = an.verificar(raw, data, v)
+        except Exception as e:  # noqa: BLE001
+            log.append("%s: error inesperado (%s)" % (nombre, e))
+            detalle.append({"nombre": nombre, "ok": False, "motivo": str(e)})
+            continue
+        ver = an.verificar(raw, data, v, pf)
         salidas.append((nombre, data))
-        log.append(f"{nombre}: {resumen['tocadas']} matriz/matrices a e33 = {v:g} · "
-                   f"{ver['bytes_distintos']} bytes cambiados · verificado "
-                   f"{ver['e33_ok']}/{ver['matrices']} · {len(data)} bytes")
+        log.append("%s: %d matriz/matrices a e33 = %g · %d bytes cambiados · "
+                   "verificado %d/%d · %d bytes"
+                   % (nombre, resumen["tocadas"], v, ver["bytes_distintos"],
+                      ver["e33_ok"], ver["matrices"], len(data)))
         detalle.append({"nombre": nombre, "ok": True, "valor": v, "modo": m,
-                        "cambios": cambios, "resumen": resumen, "verificacion": ver})
+                        "profundo": bool(pf), "cambios": cambios,
+                        "resumen": resumen, "verificacion": ver})
 
     if not salidas:
         return jsonify(error="No se pudo aplicar a ningún archivo", log=log, detalle=detalle), 400
@@ -871,12 +939,14 @@ def api_antena_apply():
     informe += ["", "Detalle por archivo", "-" * 60]
     for d in detalle:
         if d.get("ok"):
-            informe.append(f"{d['nombre']}  e33 = {d['valor']:g}  modo {d['modo']}")
+            informe.append("%s  e33 = %g  modo %s%s"
+                           % (d["nombre"], d["valor"], d["modo"],
+                              " (escaneo profundo)" if d.get("profundo") else ""))
             for c in d["cambios"]:
-                informe.append(f"   · Path ID {c['path_id']} · {c['matrices']} matrices · "
-                               f"{c['antes']} -> {c['despues']:g}")
+                informe.append("   · Path ID %s · %d matrices · %s -> %g"
+                               % (c["path_id"], c["matrices"], c.get("antes"), c["despues"]))
         else:
-            informe.append(f"{d['nombre']}  SIN CAMBIOS: {d.get('motivo', '')}")
+            informe.append("%s  SIN CAMBIOS: %s" % (d["nombre"], d.get("motivo", "")))
     paquete = an.zip_de(salidas + [("_informe-antena.txt", "\n".join(informe).encode("utf-8"))])
     return download(paquete, "avatares-antena.zip", log, cab)
 
@@ -889,6 +959,7 @@ def api_key():
     if k and len(k) != 16:
         return jsonify(error="La clave tiene que ser de 16 caracteres"), 400
     KEY = k
+    an.poner_clave(k)
     return jsonify(ok=True, activa=bool(k))
 
 
@@ -916,6 +987,7 @@ def api_key_find():
                              "global-metadata.dat o con un volcado de memoria del proceso."), 404
     global KEY
     KEY = found if isinstance(found, str) else found.decode()
+    an.poner_clave(KEY)
     return jsonify(ok=True, key=KEY)
 
 
@@ -1190,7 +1262,7 @@ td.val input{width:120px;padding:3px;font-size:12px}
 
 <!-- ANTENA -->
 <section id="s-antena">
-  <h2>5 · Avatares antena (e33 = 100)</h2>
+  <h2>5 · Avatares antena (e33)</h2>
   <p class="hint">Sube los bundles de avatar (los <code>optionalab_avatar_…</code> o los
   <code>assetindexer…</code>) y les pone <b>e33 = 100</b> en las matrices de
   <code>meshData.bindPoses</code>. Ese es el efecto antena. No toca geometría, ni texturas, ni el
@@ -1208,20 +1280,30 @@ td.val input{width:120px;padding:3px;font-size:12px}
       <label>Qué matrices tocar</label>
       <select id="an-modo">
         <option value="uno">Solo las que están en 1 (receta original)</option>
-        <option value="todas">Forzar todas las del array</option>
+        <option value="todas">Forzar todas las del array (archivo ya tocado)</option>
       </select>
     </div>
   </div>
 
-  <p class="hint">Primero dale a <b>Analizar</b>: te dice cuántas matrices trae cada archivo, cuántas
-  están en 1 y si ya está hecho. Luego <b>Aplicar y descargar</b>.</p>
-  <button class="act" id="an-scan">Analizar</button>
+  <label style="text-transform:none;font-weight:400;margin-top:10px">
+    <input type="checkbox" id="an-prof"> Escaneo profundo (assetindexer y arrays sin contador)
+  </label>
+  <p class="hint">Déjalo apagado salvo que el archivo salga «sin matrices». El modo profundo barre el
+  contenido a lo bruto: saca más tandas, pero puede colar matrices que no son <code>bindPoses</code>.
+  Es el plan B para los <code>assetindexer</code> que no traen la cuenta delante del array.</p>
+
+  <p class="hint">Primero <b>Analizar</b>: te dice qué trae cada archivo, si viene comprimido o cifrado,
+  cuántas matrices tiene y en qué estado. Luego <b>Aplicar y descargar</b>.</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="act" id="an-scan">Analizar</button>
+    <button class="gh" style="margin:0" id="an-dump">⬇ Descargar dump (.txt / .zip)</button>
+  </div>
   <div id="an-out"></div>
 
   <details style="margin-top:16px" open><summary>Reglas por archivo (se aplican solas)</summary>
     <p class="hint">Si el nombre del archivo coincide con un patrón, se usa ese valor en vez del
     general. Ejemplos: <code>*keli*</code> → 60 · <code>optionalab_avatar_5*</code> → 100 ·
-    <code>*mesh*</code> → 150. Se guardan en este navegador.</p>
+    <code>assetindexer*</code> → 150 + profundo. Se guardan en este navegador.</p>
     <div id="an-reglas"></div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
       <button class="gh" style="margin:0" onclick="anAddRegla()">+ Añadir regla</button>
@@ -1807,6 +1889,7 @@ fetch('/api/guide').then(r=>r.json()).then(j=>{
 // ---------- avatares antena
 const AN_KEY = 'bs_antena_reglas';
 let anReglas = [];
+let anFiles = [];        // File objects de la última tanda (para el dump por archivo)
 function anCargarReglas(){
   try{ anReglas = JSON.parse(localStorage.getItem(AN_KEY)||'[]'); }catch(e){ anReglas = []; }
   if(!Array.isArray(anReglas)) anReglas = [];
@@ -1819,18 +1902,32 @@ function anPintarReglas(){
     box.innerHTML = '<p class="hint">Sin reglas: se usa el valor general para todos los archivos.</p>';
     return;
   }
-  let h = '<table><tr><th>Patrón del nombre</th><th>Valor e33</th><th>Modo</th><th></th></tr>';
+  let h = '<table><tr><th>Patrón del nombre</th><th>Valor e33</th><th>Modo</th><th>Profundo</th><th></th></tr>';
   anReglas.forEach((r,i)=>{
+    const pf = r.profundo===true?'si':(r.profundo===false?'no':'auto');
     h += `<tr><td><input data-i="${i}" data-k="patron" value="${esc(r.patron||'')}" placeholder="*keli*"></td>
       <td><input data-i="${i}" data-k="valor" value="${esc(r.valor===undefined||r.valor===null?'':r.valor)}" style="width:90px"></td>
       <td><select data-i="${i}" data-k="modo">
         <option value="uno"${r.modo==='todas'?'':' selected'}>solo 1</option>
         <option value="todas"${r.modo==='todas'?' selected':''}>todas</option></select></td>
+      <td><select data-i="${i}" data-k="profundo">
+        <option value="auto"${pf==='auto'?' selected':''}>auto</option>
+        <option value="si"${pf==='si'?' selected':''}>sí</option>
+        <option value="no"${pf==='no'?' selected':''}>no</option></select></td>
       <td><button class="gh" style="margin:0" onclick="anBorrarRegla(${i})">✕</button></td></tr>`;
   });
   box.innerHTML = h + '</table>';
   box.querySelectorAll('input,select').forEach(el=>{
-    el.onchange = ()=>{ anReglas[+el.dataset.i][el.dataset.k] = el.value; anGuardarReglas(); };
+    el.onchange = ()=>{
+      const i = +el.dataset.i, k = el.dataset.k, v = el.value;
+      if(k==='profundo'){
+        if(v==='auto') delete anReglas[i].profundo;
+        else anReglas[i].profundo = (v==='si');
+      } else {
+        anReglas[i][k] = v;
+      }
+      anGuardarReglas();
+    };
   });
 }
 function anAddRegla(){ anReglas.push({patron:'', valor:'100', modo:'uno'}); anGuardarReglas(); anPintarReglas(); }
@@ -1839,17 +1936,24 @@ function anVaciarReglas(){
   if(!confirm('¿Vaciar las reglas de antena guardadas en este navegador?')) return;
   anReglas = []; anGuardarReglas(); anPintarReglas();
 }
+function anProfundo(){ const c = $('#an-prof'); return !!(c && c.checked); }
 function anPerfil(){
   return {por_defecto:{valor:$('#an-valor').value, modo:$('#an-modo').value},
           reglas: anReglas.filter(r=>(r.patron||'').trim())};
 }
+function anSel(){
+  const fs = $('#an-files').files;
+  if(!fs || !fs.length){ alert('Elige uno o varios archivos de avatar'); return null; }
+  anFiles = [...fs];
+  return anFiles;
+}
 anCargarReglas();
 
 $('#an-scan').onclick = async ()=>{
-  const fs = $('#an-files').files;
-  if(!fs || !fs.length) return alert('Elige uno o varios archivos de avatar');
+  const fl = anSel(); if(!fl) return;
   const btn = $('#an-scan'); busy(btn,true,'Analizando…');
-  const fd = new FormData(); [...fs].forEach(f=>fd.append('file', f));
+  const fd = new FormData(); fl.forEach(f=>fd.append('file', f));
+  if(anProfundo()) fd.append('profundo','1');
   try{
     const r = await fetch('/api/antena/scan',{method:'POST',body:hdrsForm(fd),headers:headers()});
     const j = await r.json();
@@ -1858,27 +1962,49 @@ $('#an-scan').onclick = async ()=>{
       ${fmt('Con matrices', j.totales.con_matrices)}
       ${fmt('Matrices en total', j.totales.matrices)}
       ${fmt('Con e33 = 1 (para aplicar)', j.totales.e33_1)}
-      ${fmt('Ya en 100', j.totales.e33_100)}</div>`;
-    h += '<table><tr><th>Archivo</th><th>Objetos</th><th>Arrays</th><th>Matrices</th><th>e33=1</th><th>e33=100</th><th>Estado</th></tr>';
-    j.archivos.forEach(a=>{
+      ${fmt('Ya tocadas', j.totales.e33_100 + j.totales.e33_otros)}
+      ${fmt('Tandas profundas', j.totales.profundos||0)}</div>`;
+    if(j.profundo) h += '<p class="hint">Escaneo profundo activado: las tandas marcadas «barrido» no vienen de un array con contador.</p>';
+    h += '<table><tr><th>Archivo</th><th>Peso</th><th>Compresión</th><th>Objetos</th><th>Arrays</th><th>Matrices</th><th>e33=1</th><th>Estado</th><th></th></tr>';
+    j.archivos.forEach((a,ix)=>{
       if(!a.ok){
-        h += `<tr class="off"><td>${esc(a.nombre)}</td><td colspan="6"><span class="bad">${esc(a.error)}</span></td></tr>`;
+        const d = a.diag||{};
+        let extra = `<span class="bad">${esc(a.error)}</span>`;
+        if(d.declarado!==undefined) extra += `<div class="hint">real ${d.real} · declarado ${d.declarado} · sobran ${d.sobran} · faltan ${d.faltan}</div>`;
+        if(d.pista) extra += `<div class="hint">${esc(d.pista)}</div>`;
+        h += `<tr class="off"><td>${esc(a.nombre)}</td><td colspan="8">${extra}</td></tr>`;
         return;
       }
-      const t = a.totales;
-      const estado = !t.matrices
-        ? '<span class="bad">sin matrices (¿es un avatar?)</span>'
-        : (t.e33_1 ? '<span class="ok">listo para aplicar</span>' : '<span>ya modificado</span>');
-      h += `<tr><td>${esc(a.nombre)}</td><td>${a.bundle.objetos}</td><td>${t.arrays}</td>
-        <td>${t.matrices}</td><td>${t.e33_1}</td><td>${t.e33_100}</td><td>${estado}</td></tr>`;
+      const t = a.totales, b = a.bundle;
+      let estado;
+      if(!t.matrices) estado = '<span class="bad">sin matrices (¿es un avatar?)</span>';
+      else if(t.e33_1) estado = '<span class="ok">listo para aplicar</span>';
+      else estado = '<span>ya modificado</span>';
+      if(t.e33_1 && t.e33_otros) estado += ' <span class="hint">(mixto)</span>';
+      h += `<tr><td>${esc(a.nombre)}</td><td>${Math.round(a.peso/1024)} KB</td>
+        <td>${esc(b.compresion)}${b.cifrado?' · cifrado':''}</td>
+        <td>${b.objetos}</td><td>${t.arrays}</td><td>${t.matrices}</td><td>${t.e33_1}</td>
+        <td>${estado}</td>
+        <td><button class="gh" style="margin:0" onclick="anDumpUno(${ix})">⬇ dump</button></td></tr>`;
+      if(a.aviso) h += `<tr><td colspan="9" class="hint">${esc(a.aviso)}</td></tr>`;
     });
     h += '</table>';
-    j.archivos.filter(a=>a.ok && a.mallas && a.mallas.length).forEach(a=>{
-      h += `<details><summary>${esc(a.nombre)} · ${a.mallas.length} array(s) de matrices</summary>
-        <table><tr><th>Path ID</th><th>Offset</th><th>Matrices</th><th>e33</th></tr>`;
+    j.archivos.filter(a=>a.ok).forEach(a=>{
+      const b = a.bundle;
+      h += `<details><summary>${esc(a.nombre)} · cabecera y arrays</summary>
+        <div class="kv">
+          ${fmt('Unity', esc(b.unity))}${fmt('Formato', b.formato)}${fmt('Tabla', esc(b.tabla))}
+          ${fmt('Tamaño', b.tamano + ' bytes')}${fmt('Declarado', b.declarado + ' bytes')}
+          ${fmt('Relleno', b.relleno + ' bytes')}${fmt('Descomprimido', (b.archivos||'') + ' archivo(s)')}
+        </div>`;
+      if(!a.mallas || !a.mallas.length){
+        h += '<p class="hint">Sin arrays de matrices reconocibles.</p></details>';
+        return;
+      }
+      h += `<table><tr><th>Path ID</th><th>Archivo</th><th>Offset</th><th>Matrices</th><th>e33 (valores)</th><th>Origen</th></tr>`;
       a.mallas.forEach(m=>{
-        h += `<tr><td>${m.path_id}</td><td>${m.offset}</td><td>${m.matrices}</td>
-          <td>${m.e33_valores.join(', ')}</td></tr>`;
+        h += `<tr><td>${m.path_id}</td><td>${esc(m.archivo||'')}</td><td>${m.offset}</td>
+          <td>${m.matrices}</td><td>${m.e33_valores.join(', ')}</td><td>${esc(m.modo||'')}</td></tr>`;
       });
       h += '</table></details>';
     });
@@ -1887,16 +2013,51 @@ $('#an-scan').onclick = async ()=>{
   finally{ busy(btn,false); }
 };
 
+$('#an-dump').onclick = async ()=>{
+  const fl = anSel(); if(!fl) return;
+  const btn = $('#an-dump'); busy(btn,true,'Volcando…');
+  const fd = new FormData(); fl.forEach(f=>fd.append('file', f));
+  if(anProfundo()) fd.append('profundo','1');
+  fd.append('perfil', JSON.stringify(anPerfil()));
+  try{
+    const r = await fetch('/api/antena/dump',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const tipo = r.headers.get('Content-Type')||'';
+    if(!r.ok || tipo.includes('application/json')){
+      const j = await r.json().catch(()=>({}));
+      $('#an-out').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo volcar')}</pre>`;
+      return;
+    }
+    const o = await saveBlob(r, 'dumps-antena.zip');
+    $('#an-out').insertAdjacentHTML('afterbegin',
+      `<pre class="ok">Dump descargado: ${esc(o.name)} (${o.size} bytes)</pre>`);
+  }catch(e){ $('#an-out').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+async function anDumpUno(ix){
+  const f = anFiles[ix]; if(!f) return;
+  const fd = new FormData(); fd.append('file', f);
+  if(anProfundo()) fd.append('profundo','1');
+  fd.append('perfil', JSON.stringify(anPerfil()));
+  const r = await fetch('/api/antena/dump',{method:'POST',body:hdrsForm(fd),headers:headers()});
+  const tipo = r.headers.get('Content-Type')||'';
+  if(!r.ok || tipo.includes('application/json')){
+    const j = await r.json().catch(()=>({}));
+    return alert(j.error||'No se pudo volcar');
+  }
+  await saveBlob(r, 'dump.txt');
+}
+
 $('#an-go').onclick = async ()=>{
-  const fs = $('#an-files').files;
-  if(!fs || !fs.length) return alert('Elige uno o varios archivos de avatar');
+  const fl = anSel(); if(!fl) return;
   const v = $('#an-valor').value;
   if(v==='' || isNaN(parseFloat(v))) return alert('Pon un valor numérico de e33 (ej.: 100)');
   const btn = $('#an-go'); busy(btn,true,'Aplicando…');
   const fd = new FormData();
-  [...fs].forEach(f=>fd.append('file', f));
+  fl.forEach(f=>fd.append('file', f));
   fd.append('valor', v);
   fd.append('modo', $('#an-modo').value);
+  if(anProfundo()) fd.append('profundo','1');
   fd.append('perfil', JSON.stringify(anPerfil()));
   try{
     const r = await fetch('/api/antena/apply',{method:'POST',body:hdrsForm(fd),headers:headers()});

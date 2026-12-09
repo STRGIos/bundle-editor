@@ -8,7 +8,8 @@
     python3 cli.py convert mod.bundle  original_destino.bundle  salida.bundle  [--index]
     python3 cli.py set    archivo.bundle  salida.bundle  -9165109095992080675 meshData.umaBones[8].scale.x 1.55
     python3 cli.py bones  archivo.bundle
-    python3 cli.py antena carpeta_avatares/ salida/ --valor 100 --modo uno [--perfil reglas.json] [--zip antena.zip]
+    python3 cli.py antena carpeta_avatares/ salida/ --valor 100 --modo uno [--perfil reglas.json] [--zip antena.zip] [--profundo]
+    python3 cli.py antenna-dump archivo_o_carpeta/ [salida/] [--profundo]
 """
 import json
 import os
@@ -18,6 +19,7 @@ import bundlecore as bc
 import antena as an
 
 KEY = os.environ.get("UNITYCN_KEY", "").strip()
+an.poner_clave(KEY)
 
 
 def cmd_info(p):
@@ -129,12 +131,33 @@ def cmd_bones(p):
 
 
 
-def cmd_antena(ruta, salida=None, valor=100.0, modo="uno", perfil=None, zip_out=None):
+def cmd_antena_dump(ruta, salida=None, profundo=False):
+    """Escribe un .txt de volcado por cada bundle (cabecera, bloques, objetos, matrices)."""
+    if os.path.isdir(ruta):
+        rutas = sorted(os.path.join(ruta, n) for n in os.listdir(ruta)
+                       if os.path.isfile(os.path.join(ruta, n)))
+    else:
+        rutas = [ruta]
+    destino = salida or "."
+    os.makedirs(destino, exist_ok=True) if os.path.isdir(destino) or salida else None
+    for p in rutas:
+        nombre = os.path.basename(p)
+        base = os.path.splitext(nombre)[0] or "bundle"
+        out = os.path.join(destino, base + "_dump.txt") if salida else base + "_dump.txt"
+        with open(p, "rb") as fh:
+            txt = an.dump(fh.read(), nombre, profundo=profundo)
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(txt)
+        print(f"OK   {nombre} -> {out} ({txt.count(chr(10))} líneas)")
+
+
+def cmd_antena(ruta, salida=None, valor=100.0, modo="uno", perfil=None, zip_out=None,
+               profundo=False):
     """Pone e33 = valor en las matrices bindPoses (efecto antena)."""
     aj = None
     if perfil:
         aj = json.load(open(perfil, encoding="utf-8"))
-    res = an.lote(ruta, salida, aj, valor, modo, zip_out)
+    res = an.lote(ruta, salida, aj, valor, modo, zip_out, profundo)
     hechos = 0
     for r in res:
         if r.get("ok"):
@@ -171,6 +194,11 @@ if __name__ == "__main__":
                      "name" if "--name" in a else "pid", "--borrar" in a)
     elif c == "bones":
         cmd_bones(a[1])
+    elif c in ("antenna-dump", "antena-dump"):
+        resto = [x for x in a[1:] if not x.startswith("--")]
+        cmd_antena_dump(resto[0],
+                        resto[1] if len(resto) > 1 else None,
+                        "--profundo" in a)
     elif c == "antena":
         resto = [x for x in a[1:] if not x.startswith("--")]
         opts = [x for x in a[1:] if x.startswith("--")]
@@ -184,6 +212,7 @@ if __name__ == "__main__":
                    float(opt("--valor", "100").replace(",", ".")),
                    opt("--modo", "uno"),
                    opt("--perfil"),
-                   opt("--zip"))
+                   opt("--zip"),
+                   "--profundo" in a)
     else:
         print(__doc__)

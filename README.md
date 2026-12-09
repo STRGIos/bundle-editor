@@ -140,8 +140,9 @@ que espera tu build (`assetindexer.XXXXXXXX~3D`), el juego no lo carga y "no pas
   por eso la conversión usa el original de destino como molde y copia su nombre.
 - El contenido del avatar (mallas, huesos, recetas) es igual en iOS y Android en la misma
   versión; lo que cambia es el índice (`Items`) que registra el bundle.
-- La salida se guarda sin cifrado y sin bandera: es lo que acepta el juego (los bundles
-  antiguos que funcionan también están así).
+- Si el bundle de entrada venía cifrado de verdad (UnityCN) y tienes la clave puesta, la salida
+  se vuelve a cifrar igual; si no venía cifrado, sale en claro. Se respetan siempre los flags del
+  original salvo la compresión, que se deja como estaba.
 
 ## Estructura
 
@@ -156,6 +157,24 @@ EXPLICACION-ANTENA.txt la explicación técnica del método, paso a paso
 requirements.txt
 render.yaml
 ```
+
+## Cambios de esta versión (2026-12-09)
+
+- **Lector blindado**: aguanta bloques con el tamaño mal declarado (`Decompression failed.
+  Error code: 28712` / `insufficient space`), tabla al final con relleno detrás, bytes de más
+  o basura delante del `UnityFS`, y tamaño declarado mentiroso. En vez de una interpretación
+  prueba varias y se queda con la que descomprime y cuadra con el índice.
+- **Clave UnityCN conectada a antena**: antes la clave de la pestaña «Clave» solo llegaba a las
+  demás pestañas; «Avatares antena» decía «no pude descomprimir» aunque tuvieras la clave. Ahora
+  se pasa al motor en escanear, dump y aplicar, y al guardar se re-cifra si el original venía así.
+- **Dump descargable por archivo**: botón por fila y «Descargar dump (.txt / .zip)» con cabecera,
+  bloques, rutas internas, Path ID de cada objeto, offsets de cada matriz y las reglas aplicadas.
+- **Reglas por archivo con precedencia buena**: gana la regla más específica, no la última de la
+  lista (un `*` general ya no pisa a `*keli*`).
+- **Escaneo profundo seguro**: si el archivo ya se detecta bien, el barrido no se aplica (en Kelly
+  añadía 25 matrices que no son bindPoses). Solo entra cuando no hay detección normal, que es el
+  caso de los assetindexers raros. El análisis avisa de cuántas «de más» hay sin tocarlas.
+- **ZIP sin nombres repetidos**: dos archivos con el mismo nombre entran como `nombre (2)`.
 
 ## Aviso
 
