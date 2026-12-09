@@ -6,7 +6,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bundlecore as bc
 
-BASE = "/tmp/w/ff/comparar sacar codigos dumps etc"
+BASE = (sys.argv[1] if len(sys.argv) > 1 else "/tmp/ffz/comparar sacar codigos dumps etc")
 OUT = os.path.dirname(os.path.abspath(__file__))
 
 ETIQUETAS = {
@@ -33,6 +33,8 @@ for d in sorted(os.listdir(BASE)):
         "unity": op.info["unity_revision"], "formato": op.info["format"],
         "flags": op.info["flags"], "bandera_falsa": op.info["fake_flag"],
         "cifrado_real": op.info["encrypted"], "objetos": len(objs),
+        "sobran_bytes": op.info["diag"]["sobran"], "reparado": op.info["reparado"],
+        "reparacion": op.info["reparacion"],
         "path": p, "env": op.env,
     })
 
@@ -88,6 +90,8 @@ for f in files:
     else:
         ver = "OK"
     A(f"{f['etiqueta']:26s} {f['bytes']:7d} {f['unity']:12s} 0x{f['flags']:05X} {f['objetos']:5d}  {ver}")
+    if f["reparado"]:
+        A(f"{'':26s} arreglo de cabecera: {f['reparacion']}")
 A("")
 A("Todas las 'originales' traen la bandera de cifrado UnityCN (0x200) puesta SIN estar")
 A("cifradas de verdad: el contenido está en claro. Es el detalle que rompe los mods.")
@@ -131,6 +135,19 @@ A("   4. Copia el índice (Items) del original Android al mod  ->  quedan 8 entr
 A("   5. QUITA el bit 0x200 de flags si quedó puesto.")
 A("   6. Guarda con el NOMBRE exacto del original Android (assetindexer.XXXX~3D).")
 A("   Con la pestaña Convertir eso es un solo botón.")
+A("")
+A("5b) LA OTRA FORMA: COPIAR LOS CAMBIOS (pestaña 'Aplicar a otro bundle')")
+A("-" * 78)
+A("   Convertir reempaqueta el mod entero. Aplicar copia SOLO los campos que cambian")
+A("   del mod al original de destino, y deja el resto del destino como estaba.")
+A("   Sirve cuando el original de destino es de otra versión o de otra plataforma y")
+A("   no quieres arrastrar nada del mod: texturas, materiales, recetas se quedan los")
+A("   del build de destino.")
+A("   · Si los dos builds son de la misma versión -> Path ID coinciden: modo 'Path ID'.")
+A("   · Si no coinciden -> modo 'Nombre': busca el mismo objeto por su nombre.")
+A("   · Si el mod borró objetos y los quieres borrar también, marca la casilla.")
+A("   Prueba hecha con tus archivos: mod iOS Max -> original Android Max = 26 campos")
+A("   aplicados, 2 objetos tocados, 24 objetos en el resultado, sin bandera.")
 A("")
 A("6) RECETA: iOS Normal -> iOS Max (y cualquier cruce entre versiones)")
 A("-" * 78)

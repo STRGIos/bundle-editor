@@ -10,5 +10,7 @@ services:
         value: "300"
       - key: ACCESS_KEYS
         sync: false
+      - key: SECRET_KEY
+        sync: false
       - key: UNITYCN_KEY
         sync: false

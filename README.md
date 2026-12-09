@@ -16,9 +16,11 @@ y te devuelve el bundle listo para poner en el juego.
 | "¿Está roto el archivo?" | **Escáner**: dice versión de Unity, formato, flags, si el cifrado es de verdad o solo la bandera, cuántos objetos tiene, si sobran bytes al final y te deja **descargar el archivo ya arreglado**. |
 | "No sé qué cambia este mod" | **Comparar**: diff campo por campo, con Path ID + ruta + valor antes/después, y lista de **objetos borrados/añadidos**. Descarga `.txt`, `.json` y `reglas.json` listo para aplicar. |
 | "Quiero el mod en otro build, pero sin arrastrar nada más" | **Aplicar a otro bundle**: copia solo los campos que cambian del mod al original de destino (por Path ID o por nombre). El resto del destino (texturas, materiales, recetas) se queda como estaba. |
+| "No quiero escribir las reglas a mano cada vez" | **Editar valores** arranca ya con las reglas de la última comparación: tabla editable (cambias un número, desmarcas lo que no quieras, filtras por `head`/`scale`…) y un botón para aplicarlas a uno o **varios** archivos. Se guardan en el navegador, así que siguen ahí al volver. |
 | "El mod es de iOS y lo quiero en Android" | **Convertir**: usa el original de tu build como molde (nombre, versión de Unity, índice, tamaño) y devuelve el bundle adaptado. |
 | "Quiero tocar la hitbox" | **Huesos**: lista los huesos (`meshData.umaBones`) con posición/rotación/escala editables y descarga el bundle ya parcheado. |
 | "Este bundle no abre" | **Clave**: si el cifrado es real, se le puede poner la clave de 16 caracteres o buscarla dentro del `global-metadata.dat` del juego. |
+| "Quiero el efecto antena en el avatar" | **Avatares antena**: pone `e33 = 100` en las matrices de `meshData.bindPoses` (Matrix4x4f). Analiza antes, aplica a uno o a **muchos** archivos a la vez, y deja reglas por nombre de archivo (`*keli*` → 60) guardadas en el navegador. Explicación técnica completa en `EXPLICACION-ANTENA.txt`. |
 
 ---
 
@@ -41,6 +43,7 @@ python3 cli.py replicar original_destino.bundle cambios.json salida.bundle [--na
 python3 cli.py convert mod.bundle original_destino.bundle salida.bundle --index
 python3 cli.py bones   archivo.bundle
 python3 cli.py set     archivo.bundle salida.bundle -9165109095992080675 "meshData.umaBones[8].scale.x" 1.55
+python3 cli.py antena  carpeta_avatares/ salida/ --valor 100 --modo uno [--perfil reglas.json] [--zip antena.zip]
 ```
 
 ---
@@ -90,14 +93,40 @@ Con `render.yaml` incluido puedes desplegar directamente como Blueprint.
    y si dice "bandera de cifrado puesta sin estarlo". Si sale el botón de arreglar, úsalo:
    quita la bandera falsa y recorta los bytes que sobran.
 2. **Comparar** original vs mod → descarga el `.txt`. Ahí está la receta exacta.
-3. Elige una de las dos formas:
+   Al terminar, las reglas quedan cargadas en **Editar valores**.
+3. Elige una de las tres formas:
+   - **Editar valores** (la más rápida): revisas la tabla, retocas los valores que quieras,
+     desmarcas lo que no, subes tu archivo limpio (o varios) y pulsas aplicar.
    - **Convertir**: reempaqueta el mod entero usando el original de tu build como molde.
-   - **Aplicar a otro bundle**: copia solo los cambios al original de destino.
+   - **Aplicar a otro bundle** (dentro de Comparar): copia solo los cambios al original de destino.
 4. **Verificar**: vuelve a Escanear el archivo descargado. Tiene que abrir y tener objetos.
 5. Reemplaza en la carpeta del juego (guardando copia del original).
 
 Regla de oro: **el nombre del archivo manda**. Si el bundle no se llama exactamente como el
 que espera tu build (`assetindexer.XXXXXXXX~3D`), el juego no lo carga y "no pasa nada".
+
+---
+
+## Novedades de esta versión
+
+- **Pestaña «Avatares antena»**: `e33 = 1 → 100` en las matrices de `meshData.bindPoses`
+  (Matrix4x4f). Analiza uno o varios avatares, dice cuántas matrices trae cada uno y si ya está
+  hecho, y devuelve el bundle con **el mismo nombre**. También hay `antena.py` y el comando
+  `cli.py antena` para procesar una carpeta entera.
+- **Reglas por archivo**: patrón de nombre → valor (ej. `*keli*` → 60). Se guardan en el navegador,
+  se aplican solas al subir varios archivos y en el CLI con `--perfil reglas.json`.
+- **Verificación después de escribir**: cada archivo que sale se vuelve a abrir y se comprueba que
+  tenga los mismos objetos y todas las matrices con el valor puesto (el informe lo dice).
+- Vale también para archivos reempaquetados con la tabla de bloques **al final** o con **LZMA**
+  (el tamaño declarado en la cabecera manda, así que el relleno de otros programas no molesta).
+- Arreglado un HTML roto en la pestaña «Clave» (el texto se salía del párrafo).
+
+- **Las reglas de la comparación llegan solas a "Editar valores"**: tabla con Path ID, objeto,
+  campo, valor anterior y valor nuevo editable. Filtras (`head`, `scale`, `m_Name`…), marcas o
+  desmarcas reglas y aplicas.
+- Se pueden aplicar a **varios bundles a la vez** con las mismas reglas.
+- Se guardan en el navegador (localStorage), así que al recargar o volver otro día siguen ahí.
+- También se puede cargar un `reglas.json` guardado antes.
 
 ---
 
@@ -117,10 +146,13 @@ que espera tu build (`assetindexer.XXXXXXXX~3D`), el juego no lo carga y "no pas
 ## Estructura
 
 ```
-app.py          web (Flask) + interfaz
-bundlecore.py   abrir / leer / comparar / editar / reempaquetar
-cli.py          misma cosa sin navegador
-gen_reporte.py  genera el informe de una carpeta de bundles
+app.py                 web (Flask) + interfaz
+bundlecore.py          abrir / leer / comparar / editar / reempaquetar
+antena.py              motor del efecto antena (leer/escribir UnityFS, detectar
+                       bindPoses y cambiar e33, reglas por archivo y lote)
+cli.py                 misma cosa sin navegador
+gen_reporte.py         genera el informe de una carpeta de bundles
+EXPLICACION-ANTENA.txt la explicación técnica del método, paso a paso
 requirements.txt
 render.yaml
 ```

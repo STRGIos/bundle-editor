@@ -8,12 +8,14 @@
     python3 cli.py convert mod.bundle  original_destino.bundle  salida.bundle  [--index]
     python3 cli.py set    archivo.bundle  salida.bundle  -9165109095992080675 meshData.umaBones[8].scale.x 1.55
     python3 cli.py bones  archivo.bundle
+    python3 cli.py antena carpeta_avatares/ salida/ --valor 100 --modo uno [--perfil reglas.json] [--zip antena.zip]
 """
 import json
 import os
 import sys
 
 import bundlecore as bc
+import antena as an
 
 KEY = os.environ.get("UNITYCN_KEY", "").strip()
 
@@ -126,6 +128,28 @@ def cmd_bones(p):
             print(f"  [{b['i']:3d}] {b['name']:24s} escala {b['scale']}  pos {b['pos']}")
 
 
+
+def cmd_antena(ruta, salida=None, valor=100.0, modo="uno", perfil=None, zip_out=None):
+    """Pone e33 = valor en las matrices bindPoses (efecto antena)."""
+    aj = None
+    if perfil:
+        aj = json.load(open(perfil, encoding="utf-8"))
+    res = an.lote(ruta, salida, aj, valor, modo, zip_out)
+    hechos = 0
+    for r in res:
+        if r.get("ok"):
+            hechos += 1
+            v = r["verificacion"]
+            print(f"OK   {r['archivo']}: {r['matrices']} matrices a e33 = {r['valor']:g} "
+                  f"· {v['bytes_distintos']} bytes · verificado {v['e33_ok']}/{v['matrices']}")
+        else:
+            print(f"--   {r['archivo']}: {r['estado']}")
+    print(f"\n{hechos}/{len(res)} archivo(s) modificados" +
+          (f" · paquete en {zip_out}" if zip_out else ""))
+    if not hechos:
+        sys.exit(1)
+
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if not a:
@@ -147,5 +171,19 @@ if __name__ == "__main__":
                      "name" if "--name" in a else "pid", "--borrar" in a)
     elif c == "bones":
         cmd_bones(a[1])
+    elif c == "antena":
+        resto = [x for x in a[1:] if not x.startswith("--")]
+        opts = [x for x in a[1:] if x.startswith("--")]
+        def opt(nombre, defecto=None):
+            for i, o in enumerate(a):
+                if o == nombre and i + 1 < len(a):
+                    return a[i + 1]
+            return defecto
+        cmd_antena(resto[0],
+                   resto[1] if len(resto) > 1 else None,
+                   float(opt("--valor", "100").replace(",", ".")),
+                   opt("--modo", "uno"),
+                   opt("--perfil"),
+                   opt("--zip"))
     else:
         print(__doc__)

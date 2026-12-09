@@ -33,6 +33,7 @@ import uuid
 from flask import Flask, Response, jsonify, redirect, request, send_file
 
 import bundlecore as bc
+import antena as an
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_MB", "300")) * 1024 ** 2
@@ -788,6 +789,98 @@ def api_bones_set():
     return download(out, name, log)
 
 
+# ---------------------------------------------------------------- antena
+def _antena_files():
+    fs = request.files.getlist("file") or request.files.getlist("files")
+    return [f for f in fs if f and f.filename]
+
+
+@app.post("/api/antena/scan")
+def api_antena_scan():
+    """Radiografía de uno o varios avatares: matrices de bindPoses y su estado."""
+    fs = _antena_files()
+    if not fs:
+        return jsonify(error="Sube al menos un archivo"), 400
+    salida = []
+    tot = {"archivos": 0, "con_matrices": 0, "arrays": 0, "matrices": 0, "e33_1": 0, "e33_100": 0}
+    for f in fs:
+        nombre = safe_name(f.filename)
+        raw = f.read()
+        item = {"nombre": nombre, "peso": len(raw)}
+        try:
+            a = an.analizar(raw)
+            item.update(ok=True, bundle=a["bundle"], mallas=a["mallas"], totales=a["totales"])
+            tot["archivos"] += 1
+            if a["totales"]["matrices"]:
+                tot["con_matrices"] += 1
+            for k in ("arrays", "matrices", "e33_1", "e33_100"):
+                tot[k] += a["totales"][k]
+        except Exception as e:
+            item.update(ok=False, error=str(e))
+        salida.append(item)
+    return jsonify(archivos=salida, totales=tot)
+
+
+@app.post("/api/antena/apply")
+def api_antena_apply():
+    """Pone e33 = valor en las matrices de bindPoses y devuelve el bundle (o un zip)."""
+    fs = _antena_files()
+    if not fs:
+        return jsonify(error="Sube al menos un archivo"), 400
+    try:
+        valor = float((request.form.get("valor") or "100").replace(",", "."))
+    except Exception:
+        return jsonify(error="El valor de e33 tiene que ser un número (ej.: 100)"), 400
+    modo = request.form.get("modo") or "uno"
+    if modo not in ("uno", "todas"):
+        modo = "uno"
+    try:
+        perfil = json.loads(request.form.get("perfil") or "{}") or {}
+    except Exception:
+        return jsonify(error="Las reglas por archivo no son JSON válido"), 400
+
+    log, detalle, salidas = [], [], []
+    for f in fs:
+        nombre = safe_name(f.filename)
+        v, m = an.regla_para(nombre, perfil) if perfil else (valor, modo)
+        raw = f.read()
+        try:
+            data, cambios, resumen = an.aplicar(raw, v, m)
+        except an.AntenaError as e:
+            log.append(f"{nombre}: {e}")
+            detalle.append({"nombre": nombre, "ok": False, "motivo": str(e)})
+            continue
+        ver = an.verificar(raw, data, v)
+        salidas.append((nombre, data))
+        log.append(f"{nombre}: {resumen['tocadas']} matriz/matrices a e33 = {v:g} · "
+                   f"{ver['bytes_distintos']} bytes cambiados · verificado "
+                   f"{ver['e33_ok']}/{ver['matrices']} · {len(data)} bytes")
+        detalle.append({"nombre": nombre, "ok": True, "valor": v, "modo": m,
+                        "cambios": cambios, "resumen": resumen, "verificacion": ver})
+
+    if not salidas:
+        return jsonify(error="No se pudo aplicar a ningún archivo", log=log, detalle=detalle), 400
+
+    cab = {"X-Detalle": json.dumps(detalle, ensure_ascii=True)}
+    if len(salidas) == 1:
+        nombre, data = salidas[0]
+        return download(data, nombre, log, cab)
+
+    informe = ["INFORME ANTENA", "=" * 60, ""]
+    informe += log
+    informe += ["", "Detalle por archivo", "-" * 60]
+    for d in detalle:
+        if d.get("ok"):
+            informe.append(f"{d['nombre']}  e33 = {d['valor']:g}  modo {d['modo']}")
+            for c in d["cambios"]:
+                informe.append(f"   · Path ID {c['path_id']} · {c['matrices']} matrices · "
+                               f"{c['antes']} -> {c['despues']:g}")
+        else:
+            informe.append(f"{d['nombre']}  SIN CAMBIOS: {d.get('motivo', '')}")
+    paquete = an.zip_de(salidas + [("_informe-antena.txt", "\n".join(informe).encode("utf-8"))])
+    return download(paquete, "avatares-antena.zip", log, cab)
+
+
 @app.post("/api/key")
 def api_key():
     global KEY
@@ -1023,6 +1116,7 @@ td.val input{width:120px;padding:3px;font-size:12px}
   <button data-t="cmp">Comparar</button>
   <button data-t="cvt">Convertir</button>
   <button data-t="bones">Huesos / hitbox</button>
+  <button data-t="antena">Avatares antena</button>
   <button data-t="edit">Editar valores</button>
   <button data-t="key">Clave</button>
   <button data-t="help">Guía</button>
@@ -1094,9 +1188,54 @@ td.val input{width:120px;padding:3px;font-size:12px}
   <div id="bn-out"></div>
 </section>
 
+<!-- ANTENA -->
+<section id="s-antena">
+  <h2>5 · Avatares antena (e33 = 100)</h2>
+  <p class="hint">Sube los bundles de avatar (los <code>optionalab_avatar_…</code> o los
+  <code>assetindexer…</code>) y les pone <b>e33 = 100</b> en las matrices de
+  <code>meshData.bindPoses</code>. Ese es el efecto antena. No toca geometría, ni texturas, ni el
+  índice: el archivo queda con su nombre y el juego lo carga igual.</p>
+
+  <label>Archivos de avatar (puedes subir varios de golpe)</label>
+  <input type="file" id="an-files" multiple>
+
+  <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
+    <div style="flex:0 0 130px">
+      <label>Valor de e33</label>
+      <input type="number" id="an-valor" step="0.5" value="100">
+    </div>
+    <div style="flex:1 1 260px">
+      <label>Qué matrices tocar</label>
+      <select id="an-modo">
+        <option value="uno">Solo las que están en 1 (receta original)</option>
+        <option value="todas">Forzar todas las del array</option>
+      </select>
+    </div>
+  </div>
+
+  <p class="hint">Primero dale a <b>Analizar</b>: te dice cuántas matrices trae cada archivo, cuántas
+  están en 1 y si ya está hecho. Luego <b>Aplicar y descargar</b>.</p>
+  <button class="act" id="an-scan">Analizar</button>
+  <div id="an-out"></div>
+
+  <details style="margin-top:16px" open><summary>Reglas por archivo (se aplican solas)</summary>
+    <p class="hint">Si el nombre del archivo coincide con un patrón, se usa ese valor en vez del
+    general. Ejemplos: <code>*keli*</code> → 60 · <code>optionalab_avatar_5*</code> → 100 ·
+    <code>*mesh*</code> → 150. Se guardan en este navegador.</p>
+    <div id="an-reglas"></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+      <button class="gh" style="margin:0" onclick="anAddRegla()">+ Añadir regla</button>
+      <button class="gh" style="margin:0" onclick="anVaciarReglas()">✕ Vaciar reglas</button>
+    </div>
+  </details>
+
+  <button class="act" id="an-go">Aplicar y descargar</button>
+  <div id="an-res"></div>
+</section>
+
 <!-- EDITAR -->
 <section id="s-edit">
-  <h2>5 · Editar valores · aplicar reglas</h2>
+  <h2>6 · Editar valores · aplicar reglas</h2>
   <p class="hint">Las reglas de la última comparación se cargan aquí solas: no hay que escribir nada a mano.
   Cambia el valor que quieras, desmarca lo que no quieras aplicar y dale al botón.</p>
 
@@ -1144,10 +1283,10 @@ td.val input{width:120px;padding:3px;font-size:12px}
 
 <!-- CLAVE -->
 <section id="s-key">
-  <h2>6 · Clave UnityCN (solo si el bundle está cifrado de verdad)</h2>
+  <h2>7 · Clave UnityCN (solo si el bundle está cifrado de verdad)</h2>
   <p class="hint">Esta clave <b>no</b> es la de acceso a la web. Esta es la de 16 caracteres del juego,
-  y solo hace falta si al escanear sale "está cifrado de verdad".</p>
-  Puedes sacarla del global-metadata.dat del juego.</p>
+  y solo hace falta si al escanear sale "está cifrado de verdad". Puedes sacarla del
+  <code>global-metadata.dat</code> del juego.</p>
   <label>Clave (16 caracteres)</label><input type="text" id="key-in" maxlength="16">
   <button class="act" id="key-go">Guardar clave</button>
   <hr style="border-color:#2a2f38;margin:16px 0">
@@ -1665,6 +1804,117 @@ fetch('/api/guide').then(r=>r.json()).then(j=>{
   j.guia.forEach(([t,l])=>{ h+=`<h3>${t}</h3><ul>`; l.forEach(x=>h+=`<li>${x}</li>`); h+='</ul>'; });
   $('#guia').innerHTML=h;
 });
+// ---------- avatares antena
+const AN_KEY = 'bs_antena_reglas';
+let anReglas = [];
+function anCargarReglas(){
+  try{ anReglas = JSON.parse(localStorage.getItem(AN_KEY)||'[]'); }catch(e){ anReglas = []; }
+  if(!Array.isArray(anReglas)) anReglas = [];
+  anPintarReglas();
+}
+function anGuardarReglas(){ try{ localStorage.setItem(AN_KEY, JSON.stringify(anReglas)); }catch(e){} }
+function anPintarReglas(){
+  const box = $('#an-reglas'); if(!box) return;
+  if(!anReglas.length){
+    box.innerHTML = '<p class="hint">Sin reglas: se usa el valor general para todos los archivos.</p>';
+    return;
+  }
+  let h = '<table><tr><th>Patrón del nombre</th><th>Valor e33</th><th>Modo</th><th></th></tr>';
+  anReglas.forEach((r,i)=>{
+    h += `<tr><td><input data-i="${i}" data-k="patron" value="${esc(r.patron||'')}" placeholder="*keli*"></td>
+      <td><input data-i="${i}" data-k="valor" value="${esc(r.valor===undefined||r.valor===null?'':r.valor)}" style="width:90px"></td>
+      <td><select data-i="${i}" data-k="modo">
+        <option value="uno"${r.modo==='todas'?'':' selected'}>solo 1</option>
+        <option value="todas"${r.modo==='todas'?' selected':''}>todas</option></select></td>
+      <td><button class="gh" style="margin:0" onclick="anBorrarRegla(${i})">✕</button></td></tr>`;
+  });
+  box.innerHTML = h + '</table>';
+  box.querySelectorAll('input,select').forEach(el=>{
+    el.onchange = ()=>{ anReglas[+el.dataset.i][el.dataset.k] = el.value; anGuardarReglas(); };
+  });
+}
+function anAddRegla(){ anReglas.push({patron:'', valor:'100', modo:'uno'}); anGuardarReglas(); anPintarReglas(); }
+function anBorrarRegla(i){ anReglas.splice(i,1); anGuardarReglas(); anPintarReglas(); }
+function anVaciarReglas(){
+  if(!confirm('¿Vaciar las reglas de antena guardadas en este navegador?')) return;
+  anReglas = []; anGuardarReglas(); anPintarReglas();
+}
+function anPerfil(){
+  return {por_defecto:{valor:$('#an-valor').value, modo:$('#an-modo').value},
+          reglas: anReglas.filter(r=>(r.patron||'').trim())};
+}
+anCargarReglas();
+
+$('#an-scan').onclick = async ()=>{
+  const fs = $('#an-files').files;
+  if(!fs || !fs.length) return alert('Elige uno o varios archivos de avatar');
+  const btn = $('#an-scan'); busy(btn,true,'Analizando…');
+  const fd = new FormData(); [...fs].forEach(f=>fd.append('file', f));
+  try{
+    const r = await fetch('/api/antena/scan',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j = await r.json();
+    if(j.error){ $('#an-out').innerHTML = `<pre class="bad">${esc(j.error)}</pre>`; return; }
+    let h = `<div class="kv">${fmt('Archivos', j.totales.archivos)}
+      ${fmt('Con matrices', j.totales.con_matrices)}
+      ${fmt('Matrices en total', j.totales.matrices)}
+      ${fmt('Con e33 = 1 (para aplicar)', j.totales.e33_1)}
+      ${fmt('Ya en 100', j.totales.e33_100)}</div>`;
+    h += '<table><tr><th>Archivo</th><th>Objetos</th><th>Arrays</th><th>Matrices</th><th>e33=1</th><th>e33=100</th><th>Estado</th></tr>';
+    j.archivos.forEach(a=>{
+      if(!a.ok){
+        h += `<tr class="off"><td>${esc(a.nombre)}</td><td colspan="6"><span class="bad">${esc(a.error)}</span></td></tr>`;
+        return;
+      }
+      const t = a.totales;
+      const estado = !t.matrices
+        ? '<span class="bad">sin matrices (¿es un avatar?)</span>'
+        : (t.e33_1 ? '<span class="ok">listo para aplicar</span>' : '<span>ya modificado</span>');
+      h += `<tr><td>${esc(a.nombre)}</td><td>${a.bundle.objetos}</td><td>${t.arrays}</td>
+        <td>${t.matrices}</td><td>${t.e33_1}</td><td>${t.e33_100}</td><td>${estado}</td></tr>`;
+    });
+    h += '</table>';
+    j.archivos.filter(a=>a.ok && a.mallas && a.mallas.length).forEach(a=>{
+      h += `<details><summary>${esc(a.nombre)} · ${a.mallas.length} array(s) de matrices</summary>
+        <table><tr><th>Path ID</th><th>Offset</th><th>Matrices</th><th>e33</th></tr>`;
+      a.mallas.forEach(m=>{
+        h += `<tr><td>${m.path_id}</td><td>${m.offset}</td><td>${m.matrices}</td>
+          <td>${m.e33_valores.join(', ')}</td></tr>`;
+      });
+      h += '</table></details>';
+    });
+    $('#an-out').innerHTML = h;
+  }catch(e){ $('#an-out').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+$('#an-go').onclick = async ()=>{
+  const fs = $('#an-files').files;
+  if(!fs || !fs.length) return alert('Elige uno o varios archivos de avatar');
+  const v = $('#an-valor').value;
+  if(v==='' || isNaN(parseFloat(v))) return alert('Pon un valor numérico de e33 (ej.: 100)');
+  const btn = $('#an-go'); busy(btn,true,'Aplicando…');
+  const fd = new FormData();
+  [...fs].forEach(f=>fd.append('file', f));
+  fd.append('valor', v);
+  fd.append('modo', $('#an-modo').value);
+  fd.append('perfil', JSON.stringify(anPerfil()));
+  try{
+    const r = await fetch('/api/antena/apply',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const tipo = r.headers.get('Content-Type')||'';
+    if(!r.ok || tipo.includes('application/json')){
+      const j = await r.json().catch(()=>({}));
+      $('#an-res').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo aplicar')}\n\n${esc((j.log||[]).join('\n'))}</pre>`;
+      return;
+    }
+    const o = await saveBlob(r, 'avatares-antena.zip');
+    let h = `<pre class="ok">Listo: ${esc(o.name)} (${o.size} bytes)\n`+esc((o.log||[]).join('\n'))+'</pre>';
+    h += `<p class="hint">Mete cada archivo en la carpeta del juego y guarda copia del original.
+      El nombre no cambia: si el bundle se llama distinto al que espera tu build, no se carga.</p>`;
+    $('#an-res').innerHTML = h;
+  }catch(e){ $('#an-res').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
 </script></body></html>"""
 
 
