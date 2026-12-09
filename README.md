@@ -21,6 +21,8 @@ y te devuelve el bundle listo para poner en el juego.
 | "Quiero tocar la hitbox" | **Huesos**: lista los huesos (`meshData.umaBones`) con posición/rotación/escala editables y descarga el bundle ya parcheado. |
 | "Este bundle no abre" | **Clave**: si el cifrado es real, se le puede poner la clave de 16 caracteres o buscarla dentro del `global-metadata.dat` del juego. |
 | "Quiero el efecto antena en el avatar" | **Avatares antena**: pone `e33 = 100` en las matrices de `meshData.bindPoses` (Matrix4x4f). Analiza antes, aplica a uno o a **muchos** archivos a la vez, y deja reglas por nombre de archivo (`*keli*` → 60) guardadas en el navegador. Explicación técnica completa en `EXPLICACION-ANTENA.txt`. |
+| "¿De qué build es este archivo y qué le hicieron?" | **Chequear** (dentro de Comparar): dice el build por el nombre del `assetindexer`, qué mod lleva dentro (antena, aimbot, antena de mano, pared gloo o limpio), el valor de `e33` / la escala del hueso, y el riesgo. Con el original de tu build al lado dice si el traslado va directo (Path ID) o por nombre. |
+| "No sé si esta pared gloo está tocada" | **Chequear → Pared gloo**: cuenta colisionadores encendidos y si lleva el parche `LevelIceWallExport` dentro. Un botón aplica las reglas de siempre: **colliders en false** y **fuera el parche IceWall**, con el archivo saliendo con su mismo nombre. |
 
 ---
 
@@ -107,7 +109,53 @@ que espera tu build (`assetindexer.XXXXXXXX~3D`), el juego no lo carga y "no pas
 
 ---
 
-## Novedades de esta versión
+## Novedades de esta versión (2026-12-10)
+
+### «Chequear» (dentro de la pestaña Comparar)
+
+Sube un archivo y te dice, sin tocar nada:
+
+- **De qué build es**: FF Max Android, FF Normal (Play Store) Android, FF Max iOS o
+  FF Normal iOS. Se reconoce por el hash del nombre del `assetindexer` (ese nombre no se puede
+  adivinar: lo calcula el build) y, si no lo conoce, por lo que trae dentro.
+- **Qué mod lleva**: antena (`bindPoses.e33`), aimbot (hueso `bone_Head` duplicado y escalado),
+  antena de mano/cuerpo (`bone_Spine` gigante), pared gloo (colisionadores + parche IceWall)
+  o limpio.
+- **Riesgo**: valora lo que más se nota en el juego. `e33 = 20–100` es lo normal; las antenas
+  antiguas traían **3000**, y eso es lo primero que canta.
+- **Traslado**: si le pones el original de tu build, dice si los Path ID coinciden
+  (los cuatro assetindexer de Free Fire los comparten al 100 %: se pasa directo) o si hay que
+  ir por nombre.
+
+### Paredes gloo (`optionalab_weapon_…`)
+
+- Detecta si está tocada o no: colisionadores encendidos/apagados y si lleva el parche
+  `LevelIceWallExport` dentro.
+- Botón para aplicar las reglas de siempre de una vez: **todos los colisionadores en false** y
+  **quitar el parche IceWall**. El archivo sale con su mismo nombre y se vuelve a abrir para
+  comprobar que quedó bien.
+
+### Antena en modo seguro
+
+La pestaña «Avatares antena» tiene ahora dos métodos:
+
+- **Seguro** (por defecto): abre el avatar y cambia solo las matrices reales de
+  `meshData.bindPoses` (46 del cuerpo masculino + 40 del femenino en un `assetindexer`).
+  Nada de barrido, ni colisionadores, ni animaciones.
+- **Barrido**: el de antes, busca matrices por todo el archivo. Cambia mucho más contenido.
+
+Si pones un valor por encima de 100, el registro te avisa.
+
+### Arreglos
+
+- **Se acabó el `SyntaxError: Unexpected token '<'`**: cualquier fallo del servidor ahora
+  devuelve un mensaje en condiciones en vez de una página HTML que el navegador no sabía leer.
+- **Comparar aguanta archivos grandes**: la lista de cambios se corta a 8000 campos y avisa
+  cuando pasa, en vez de quedarse sin memoria con una pared de 2500 objetos.
+- Los archivos de iOS que salían «vacíos por dentro»: se reintenta reconstruyendo el contenedor
+  cuando los datos vienen desplazados, y el mensaje ya no los llama inútiles.
+
+## Novedades de la versión anterior
 
 - **Pestaña «Avatares antena»**: `e33 = 1 → 100` en las matrices de `meshData.bindPoses`
   (Matrix4x4f). Analiza uno o varios avatares, dice cuántas matrices trae cada uno y si ya está
@@ -149,6 +197,8 @@ que espera tu build (`assetindexer.XXXXXXXX~3D`), el juego no lo carga y "no pas
 ```
 app.py                 web (Flask) + interfaz
 bundlecore.py          abrir / leer / comparar / editar / reempaquetar
+chequeo.py             identificar build, tipo de mod, riesgo, compatibilidad y
+                       reglas de pared gloo (colliders + parche IceWall)
 antena.py              motor del efecto antena (leer/escribir UnityFS, detectar
                        bindPoses y cambiar e33, reglas por archivo y lote)
 cli.py                 misma cosa sin navegador

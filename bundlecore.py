@@ -205,6 +205,23 @@ def open_bundle(path: str, key: str = "", name: str = "") -> Opened:
                             f"(0x{h['flags']:X} → 0x{info['flags_out']:X}).")
         return Opened(env, info, path, name)
 
+    # ¿el escritor desplazó los datos y no lo anotó en la cabecera?
+    rec = None
+    try:
+        from antena import reconstruir as _reconstruir
+        rec = _reconstruir(raw)
+    except Exception:  # noqa: BLE001
+        rec = None
+    if rec:
+        dt, k, env, n = rec
+        info["reparado"] = True
+        info["reparacion"] = "contenedor reconstruido (%d byte(s) desplazados)" % k
+        info["note"] = ("Los datos venían %d byte(s) desplazados y la cabecera no lo "
+                        "decía: contenedor rehecho, ahora abre con %d objetos." % (k, n))
+        info["reparaciones"].append({"intento": "contenedor reconstruido",
+                                     "ok": True, "objetos": n, "error": ""})
+        return Opened(env, info, path, name)
+
     if key:
         UnityPy.set_assetbundle_decrypt_key(key)
         try:
@@ -260,6 +277,28 @@ def reparar_bytes(raw: bytes):
     data = fix_size(data)
     env, n, err = _try_load(data)
     if env is None or n == 0:
+        # último recurso: rehacer el contenedor (datos desplazados por el escritor)
+        rec = None
+        try:
+            from antena import reconstruir as _reconstruir
+            rec = _reconstruir(raw)
+        except Exception:  # noqa: BLE001
+            rec = None
+        if rec:
+            dt, k, env2, n2 = rec
+            if any("parece de verdad" in x for x in log):
+                # no era cifrado real: lo que fallaba era el contenedor desalineado
+                log[:] = [x for x in log if "parece de verdad" not in x]
+                try:
+                    hh = read_header(dt)
+                    log.insert(0, "bandera de cifrado quitada (0x%X → 0x%X)"
+                               % (read_header(raw)["flags"], hh["flags"]))
+                except Exception:  # noqa: BLE001
+                    pass
+            log.append("contenedor reconstruido: los datos venían %d byte(s) "
+                       "desplazados y la cabecera no lo decía" % k)
+            log.append("comprobado: abre y tiene %d objetos" % n2)
+            return dt, log, n2
         raise ValueError("aun así no abre" + (f": {err}" if err else " (0 objetos)"))
     log.append(f"comprobado: abre y tiene {n} objetos")
     return data, log, n
@@ -427,26 +466,39 @@ def _categoria(path):
     return "campo"
 
 
-def compare_envs(env_a, env_b):
-    """Diferencias completas: campos cambiados, objetos borrados y objetos nuevos."""
+def compare_envs(env_a, env_b, max_cambios=8000, max_listas=800):
+    """Diferencias completas: campos cambiados, objetos borrados y objetos nuevos.
+
+    Con bundles grandes (paredes de 2500 objetos) la lista se corta para que la
+    web pueda devolver el resultado en vez de quedarse sin memoria o sin tiempo.
+    """
     A = {str(o.path_id): (o, tt) for o, tt in iter_objects(env_a) if tt is not None}
     B = {str(o.path_id): (o, tt) for o, tt in iter_objects(env_b) if tt is not None}
     cambios = []
     for pid in sorted(set(A) & set(B), key=str):
+        if len(cambios) >= max_cambios:
+            break
         oa_, ta = A[pid]
         tb = B[pid][1]
         nm = ta.get("m_Name") or obj_name(oa_, ta)
-        for ch in deep_diff(ta, tb):
+        for ch in deep_diff(ta, tb, limit=max_cambios - len(cambios)):
             cambios.append({"pid": pid, "name": nm, "type": oa_.type.name,
                             "path": ch["path"], "a": ch["a"], "b": ch["b"],
                             "categoria": _categoria(ch["path"])})
-    borrados = [resumen_objeto(*A[p]) for p in sorted(set(A) - set(B), key=str)]
-    agregados = [resumen_objeto(*B[p]) for p in sorted(set(B) - set(A), key=str)]
+            if len(cambios) >= max_cambios:
+                break
+    solo_a = sorted(set(A) - set(B), key=str)
+    solo_b = sorted(set(B) - set(A), key=str)
+    borrados = [resumen_objeto(*A[p]) for p in solo_a[:max_listas]]
+    agregados = [resumen_objeto(*B[p]) for p in solo_b[:max_listas]]
     indice = [c for c in cambios if c["categoria"] == "indice"]
     return {"cambios": cambios, "borrados": borrados, "agregados": agregados,
             "indice": indice, "objetos_cambiados": sorted({c["pid"] for c in cambios}, key=str),
             "solo_original": borrados, "solo_mod": agregados,
-            "objetos_a": len(A), "objetos_b": len(B)}
+            "objetos_a": len(A), "objetos_b": len(B),
+            "truncado": len(cambios) >= max_cambios or len(solo_a) > max_listas
+                        or len(solo_b) > max_listas,
+            "total_borrados": len(solo_a), "total_agregados": len(solo_b)}
 
 
 def apply_rules(env, rules, log=None, match="pid"):

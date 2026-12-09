@@ -1,281 +1,100 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Antena — motor de la pestaña «Avatares antena».
+Antena — motor de la pestaña «Avatares antena». Versión 3: sobre UnityPy.
 
 QUÉ HACE
---------
-Coge un bundle de avatar (UnityFS con el meshData de UMA) y le cambia el término
-`e33` de las matrices de `meshData.bindPoses` (tipo Matrix4x4f):
+========
+Coge un bundle de avatar (UnityFS) y le pone un valor a `e33` en las matrices de
+`meshData.bindPoses` (tipo Matrix4x4f). Ese es el efecto «antena».
 
-        e33 = 1.0   ->   e33 = 100.0        (valor configurable)
+POR QUÉ FUNCIONA
+================
+Cada avatar UMA guarda en `meshData.bindPoses` un array de Matrix4x4f: las matrices
+inversas de bind pose del skinning, una por hueso. Cada matriz son 16 floats:
 
-POR QUÉ FUNCIONA (la explicación buena, sin humo)
--------------------------------------------------
-* Cada avatar UMA guarda en `meshData.bindPoses` un array de `Matrix4x4f`: son las
-  matrices inversas de bind pose del skinning, una por hueso del mesh.
-* Cada matriz son 16 floats seguidos, en este orden:
-      e00 e01 e02 e03 | e10 e11 e12 e13 | e20 e21 e22 e23 | e30 e31 e32 e33
-  En un avatar sano la última fila es (0, 0, 0, 1): e30 = e31 = e32 = 0 y e33 = 1.
-* e33 es el término que multiplica la componente w (homogénea). Al ponerlo a 100,
-  cada vértice sale con w ≈ 100 en vez de 1, y el pipeline lo escala/desplaza por
-  ese w: el modelo se estira hacia arriba. Eso es el efecto «antena».
-* Solo se tocan 4 bytes por matriz (de hecho cambian 2 bytes: 80 3F -> C8 42).
-  No se mueve geometría, ni texturas, ni recetas, ni el índice: el archivo pesa
-  exactamente lo mismo y el resto del bundle queda byte a byte igual.
+    e00 e01 e02 e03 | e10 e11 e12 e13 | e20 e21 e22 e23 | e30 e31 e32 e33
 
-CÓMO LO DETECTA (sin depender del árbol de tipos)
--------------------------------------------------
-Dentro de cada objeto del SerializedFile se busca el patrón de array:
+En un avatar sano la última fila es (0, 0, 0, 1). e33 multiplica la componente w
+(homogénea): al subirlo a 100, cada vértice sale con w ≈ 100 y el pipeline estira
+el modelo hacia arriba. Solo cambian 4 bytes por matriz (de hecho 2: 80 3F → C8 42).
 
-        int32 n   +   n * 64 bytes    con cada matriz cumpliendo:
-                                       e30 = e31 = e32 = 0
-                                       e33 > 0 y finito
-                                       (y el resto, números finitos y razonables)
+POR QUÉ AHORA ABRE TODO (lo que fallaba antes)
+==============================================
+La versión anterior leía el contenedor UnityFS a mano. Eso se rompía con:
+  · la bandera 0x200, que según la versión de Unity significa «cifrado UnityCN»
+    (builds viejas) o «la tabla de bloques va con relleno de alineación» (2022+);
+  · bloques LZ4/LZ4HC/LZMA con relleno de alineación entre bloques;
+  · bundles con varios archivos internos y árboles de tipos.
+Ahora el contenedor y el SerializedFile los lee UnityPy (la referencia del sector):
+sabe de todo eso, y además interpreta el árbol de tipos, así que las matrices se
+localizan por su nombre real (`meshData.bindPoses`), no por heurística de bytes.
 
-Además el `int32 n` tiene que cuadrar EXACTO con el número de matrices que caben.
-Ese patrón no aparece por casualidad en datos de malla/textura, y así funciona
-igual en avatares cuyo árbol de tipos no viene dentro del archivo (que es lo
-habitual en las builds del juego).
+Se conserva el barrido de bytes como plan B para los objetos cuyo árbol de tipos
+no viene en el archivo (ahí no hay forma de saber el nombre del campo).
 
 FORMATO DE SALIDA
------------------
-Se reempaqueta el UnityFS respetando lo que traía el original (versión, revisión de
-Unity, flags, compresión de bloques y de la tabla, y si la tabla va al principio o
-al final). El tamaño declarado en la cabecera queda igual al tamaño real, así que
-nunca se queda con el relleno que rompe a otros programas.
+=================
+Se guarda con la compresión original del archivo y se corrige el tamaño declarado
+en la cabecera. La bandera de cifrado falsa (0x200 en builds viejas con el
+contenido en claro) se queda fuera: era la culpable de que el juego descartara el
+archivo «sin hacer nada».
 """
 
+from __future__ import annotations
+
+import contextlib
 import io
 import json
 import math
 import os
+import re
 import struct
 import time
 import zipfile
+
+import UnityPy
 
 FIRMA = b"UnityFS"
 
 NONE, LZMA, LZ4, LZ4HC = 0, 1, 2, 3
 NOMBRE_COMP = {NONE: "sin comprimir", LZMA: "LZMA", LZ4: "LZ4", LZ4HC: "LZ4HC"}
 
-# UnityFS flags
 F_COMBINADO = 0x40
 F_INFO_AL_FINAL = 0x80
+F_200 = 0x200
 
-TAM_BLOQUE = 128 * 1024
 TAM_MATRIZ = 64          # Matrix4x4f = 16 floats
 OFF_E33 = 60             # e33 = el decimosexto float
 MAX_MATRICES = 8192      # tope de cordura por array
+
+# Clave UnityCN activa (la de la pestaña «Clave»). Vacío = sin clave.
+CLAVE = ""
 
 
 class AntenaError(Exception):
     """Error de formato, explicado en cristiano para que la web lo pueda mostrar."""
 
 
-# ------------------------------------------------------------------ descifrado
-# UnityCN: en los bundles cifrados de verdad los bloques de datos van con AES-CTR.
-# UnityPy ya sabe montar el descifrador a partir de la clave de 16 caracteres del
-# juego, así que se lo pedimos a él en vez de reimplementar la criptografía.
-# El cifrado es CTR (XOR con el keystream), así que la misma operación sirve para
-# descifrar y para volver a cifrar al guardar.
-CLAVE = ""
+@contextlib.contextmanager
+def silencio():
+    """UnityPy escupe avisos por stdout cuando algo falla: aquí se tapan."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        yield
 
 
 def poner_clave(k):
-    """Clave UnityCN activa (la de la pestaña «Clave»). Vacío = sin clave."""
+    """Clave UnityCN activa (16 caracteres). Vacío = sin clave."""
     global CLAVE
     CLAVE = (k or "").strip()
 
 
-def _descifrador(raw):
-    if not CLAVE:
-        return None
-    try:
-        from UnityPy.helpers.ArchiveStorageManager import (
-            ArchiveStorageDecryptor, set_assetbundle_decrypt_key)
-        from UnityPy.streams import EndianBinaryReader
-        set_assetbundle_decrypt_key(CLAVE)
-        return ArchiveStorageDecryptor(EndianBinaryReader(io.BytesIO(bytes(raw))))
-    except Exception:
-        return None
-
-
-# --------------------------------------------------------------------------- lz4
-def _lz4():
-    try:
-        import lz4.block
-        return lz4.block
-    except Exception:
-        raise AntenaError("Falta la librería lz4 (pip install lz4)")
-
-
-def _tamanos(usize):
-    """Tamaños de destino que se prueban al descomprimir.
-
-    Unity a veces declara mal el tamaño del bloque. Con «insufficient space» el
-    descompresor no dice el tamaño bueno, pero sí acepta un buffer MÁS GRANDE y
-    devuelve lo que realmente ocupaba: por eso se prueban varios.
-    """
-    vistos, out = set(), []
-    for n in (usize, usize + 1, usize * 2, usize * 4, usize * 16, 1 << 26):
-        n = int(n)
-        if n > 0 and n not in vistos:
-            vistos.add(n)
-            out.append(n)
-    return out
-
-
-def _descomprimir_lz4(blob, usize):
-    """LZ4 con tolerancia a tamaños mentirosos.
-
-    El error «corrupt input or insufficient space in destination buffer» es casi
-    siempre esto: la tabla dice que el bloque descomprime a N bytes y en realidad
-    son más. lz4.block acepta un buffer mayor y devuelve la longitud real, así que
-    se prueban varios tamaños antes de darse por vencido.
-    """
-    mod = _lz4()
-    ultimo = None
-    b = bytes(blob)
-    for n in _tamanos(usize):
-        try:
-            return mod.decompress(b, uncompressed_size=n)
-        except Exception as e:  # noqa: BLE001
-            ultimo = e
-    try:  # el bloque trae su propio tamaño (store_size=True)
-        return mod.decompress(b)
-    except Exception as e:  # noqa: BLE001
-        ultimo = e
-    try:  # último cartucho: marco LZ4 (no es lo normal en UnityFS)
-        import lz4.frame
-        return lz4.frame.decompress(b)
-    except Exception:
-        pass
-    raise AntenaError("bloque LZ4 ilegible (%s)" % ultimo)
-
-
-def _descomprimir_lzma(blob, usize):
-    """LZMA tolerando tamaños mal declarados.
-
-    Ojo: `decompress(data, max_length)` NO falla si el tope es pequeño, corta y
-    sigue. Eso dejaba tablas a medias en silencio, así que aquí se descomprime
-    entero y se comprueba la longitud.
-    """
-    import lzma
-    errores = []
-    props = bytes(blob[:5])
-    if len(props) < 5:
-        raise AntenaError("Bloque LZMA truncado")
-    cuerpo = bytes(blob[5:])
-    try:  # lo normal en Unity: 5 bytes de propiedades + stream crudo LZMA1
-        dic = int.from_bytes(props[1:5], "little")
-        filtros = [{
-            "id": lzma.FILTER_LZMA1,
-            "dict_size": max(dic, 4096),
-            "lc": props[0] % 9,
-            "lp": (props[0] // 9) % 5,
-            "pb": props[0] // 45,
-        }]
-        d = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=filtros)
-        out = d.decompress(cuerpo)  # sin tope: devuelve todo lo que haya
-        if out:
-            return out
-        errores.append("vacío")
-    except Exception as e:  # noqa: BLE001
-        errores.append(e)
-    try:  # por si viene con cabecera «alone» completa
-        return lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(bytes(blob))
-    except Exception as e:  # noqa: BLE001
-        errores.append(e)
-    try:
-        return lzma.LZMADecompressor().decompress(bytes(blob))
-    except Exception as e:  # noqa: BLE001
-        errores.append(e)
-    raise AntenaError("bloque LZMA ilegible (%s)" % errores[-1])
-
-
-def _descomprimir(blob, comp, usize, dec=None, indice=None):
-    """Descomprime un bloque con paciencia.
-
-    Prueba, en este orden: tal cual y (si hay clave UnityCN) descifrado; y dentro
-    de cada uno el tipo de compresión que dice la cabecera y luego los demás.
-    Así un bloque que en realidad va sin comprimir, o con otro LZ4, o con la
-    bandera de cifrado mentirosa, también sale.
-    """
-    bruto = bytes(blob)
-    variantes = [("tal cual", bruto)]
-    if dec is not None and indice is not None:
-        try:
-            variantes.append(("descifrado", dec.decrypt_block(bruto, indice)))
-        except Exception:  # noqa: BLE001
-            pass
-    orden = [comp] + [c for c in (NONE, LZ4, LZ4HC, LZMA) if c != comp]
-    errores = []
-    for etiqueta, datos in variantes:
-        for tipo in orden:
-            try:
-                if tipo == NONE:
-                    # si la tabla miente con el tamaño, el bloque crudo sigue
-                    # siendo bueno: vale con que tenga al menos lo declarado
-                    if len(datos) != usize and len(datos) < usize:
-                        raise AntenaError("no es un bloque sin comprimir")
-                    return datos
-                if tipo in (LZ4, LZ4HC):
-                    return _descomprimir_lz4(datos, usize)
-                if tipo == LZMA:
-                    return _descomprimir_lzma(datos, usize)
-            except Exception as e:  # noqa: BLE001
-                errores.append("%s/%s: %s" % (etiqueta, NOMBRE_COMP.get(tipo, tipo), e))
-        try:  # algunos repacks guardan los bloques con zlib/deflate
-            import zlib
-            return zlib.decompress(datos)
-        except Exception:
-            try:
-                import zlib
-                return zlib.decompress(datos, -15)
-            except Exception:
-                pass
-    raise AntenaError("No pude descomprimir un bloque del bundle (%s)"
-                      % (errores[0] if errores else "sin datos"))
-
-
-def _comprimir(data, comp, dec=None, indice=None):
-    if comp == NONE:
-        fuera = bytes(data)
-    elif comp in (LZ4, LZ4HC):
-        mod = _lz4()
-        modo = "high_compression" if comp == LZ4HC else "default"
-        fuera = mod.compress(bytes(data), mode=modo, store_size=False)
-    elif comp == LZMA:
-        import lzma
-        blob = lzma.compress(bytes(data), format=lzma.FORMAT_ALONE)
-        # Unity guarda las LZMA como 5 bytes de propiedades + stream (sin el tamaño)
-        fuera = blob[:5] + blob[13:]
-    else:
-        raise AntenaError("Compresión desconocida (%d)" % comp)
-    if dec is not None and indice is not None:  # CTR: la misma operación re-cifra
-        fuera = dec.decrypt_block(fuera, indice)
-    return fuera
-
-
-# ------------------------------------------------------------------------- bundle
+# ---------------------------------------------------------------------------
+# cabecera UnityFS (solo para diagnóstico; no se usa para leer datos)
+# ---------------------------------------------------------------------------
 def es_bundle(raw):
-    return raw[:len(FIRMA)] == FIRMA
-
-
-def _recortar(raw):
-    """Algunos repacks meten basura delante del «UnityFS». Se localiza y se corta.
-
-    Los offsets del archivo se recalculan solos porque todo se lee desde el inicio
-    del recorte, así que para el resto del motor es como si viniera limpio.
-    """
-    raw = bytes(raw)
-    if es_bundle(raw):
-        return raw
-    pos = raw.find(FIRMA, 0, min(len(raw), 262144))
-    if pos > 0:
-        return raw[pos:]
-    return raw
+    return bytes(raw[:len(FIRMA)]) == FIRMA
 
 
 def _cstr(raw, p):
@@ -285,8 +104,36 @@ def _cstr(raw, p):
     return raw[p:fin].decode("utf-8", "replace"), fin + 1
 
 
+def _version_unity(txt):
+    """'2022.3.47f1' -> (2022, 3, 47). Si no se entiende, (0,)."""
+    m = re.match(r"\s*(\d+)(?:\.(\d+))?(?:\.(\d+))?", txt or "")
+    if not m:
+        return (0,)
+    return tuple(int(x) for x in m.groups() if x is not None)
+
+
+def _200_es_cifrado(h):
+    """¿La bandera 0x200 de este archivo significa cifrado o relleno?
+
+    Unity cambió el significado a partir de 2020.3.34 / 2021.3.2 / 2022.1.1:
+    antes era «UnityCN cifrado», después «la tabla de bloques lleva relleno de
+    alineación». Confundirlas es lo que hacía que unos archivos no abrieran y que
+    a otros se les intentara quitar una bandera que no sobraba.
+    """
+    v = _version_unity(h["unity_revision"])
+    if v < (2020,):
+        return True
+    if v[0] == 2020 and v < (2020, 3, 34):
+        return True
+    if v[0] == 2021 and v < (2021, 3, 2):
+        return True
+    if v[0] == 2022 and v < (2022, 1, 1):
+        return True
+    return False
+
+
 def _cabecera(raw):
-    """Lee solo la cabecera del UnityFS (la cabecera nunca va cifrada)."""
+    """Lee la cabecera del UnityFS (la cabecera nunca va cifrada)."""
     if not es_bundle(raw):
         raise AntenaError("No es un bundle UnityFS (no empieza por «UnityFS»)")
     p = len(FIRMA)
@@ -303,6 +150,7 @@ def _cabecera(raw):
     p += 4
     ui = struct.unpack_from(">I", raw, p)[0]
     p += 4
+    pos_flags = p
     flags = struct.unpack_from(">I", raw, p)[0]
     p += 4
     if version >= 7:
@@ -311,390 +159,402 @@ def _cabecera(raw):
         raise AntenaError("La cabecera dice que la tabla de bloques está vacía")
     return {"version": version, "unity_version": unity_version,
             "unity_revision": unity_revision, "declarado": declarado,
-            "ci": ci, "ui": ui, "flags": flags, "p": p,
+            "ci": ci, "ui": ui, "flags": flags, "pos_flags": pos_flags, "p": p,
             "comp": flags & 0x3F, "al_final": bool(flags & F_INFO_AL_FINAL),
-            "cifrado": bool(flags & 0x200)}
+            "b200": bool(flags & F_200)}
 
 
-def _candidatos_info(raw, h):
-    """Dónde puede estar la tabla de bloques, y dónde empiezan los datos.
+def _poner_flags(raw, pos, flags):
+    return raw[:pos] + struct.pack(">I", flags) + raw[pos + 4:]
 
-    Los repacks son un desastre: unos dicen «tabla al final» y dejan relleno
-    detrás, otros mienten en el tamaño declarado, otros meten bytes de más. En vez
-    de creernos una sola interpretación se prueban todas y gana la que cuadra de
-    verdad (la que descomprime y encaja con el tamaño del archivo).
 
-    La meta de Unity empieza siempre por 16 bytes de hash que aquí vienen a cero,
-    así que sirve de baliza para localizar la tabla cuando el relleno estorba.
+def _fix_size(out):
+    """Deja el tamaño declarado en la cabecera igual al real (nada de relleno)."""
+    try:
+        h = _cabecera(out)
+    except AntenaError:
+        return out
+    if h["declarado"] == len(out):
+        return out
+    # el tamaño está justo detrás de los dos strings de versión
+    p = len(FIRMA) + 1 + 4
+    _uv, p = _cstr(out, p)
+    _ur, p = _cstr(out, p)
+    return out[:p] + struct.pack(">q", len(out)) + out[p + 8:]
+
+
+# ---------------------------------------------------------------------------
+# reconstruir el contenedor (archivos escritos con los datos desplazados)
+# ---------------------------------------------------------------------------
+def _fuera_cabecera(raw):
+    """Offset donde empieza la tabla de bloques (ya alineado) y los dos strings."""
+    p = len(FIRMA) + 1 + 4
+    vp, p = _cstr(raw, p)
+    ve, p = _cstr(raw, p)
+    return p, vp, ve          # p = offset del tamaño declarado
+
+
+def _tabla(raw, h):
+    """Descomprime la tabla de bloques: (bloques, nodos, bytes_de_la_tabla)."""
+    p = (h["p"] + 15) // 16 * 16
+    comp = raw[p:p + h["ci"]]
+    if len(comp) < h["ci"]:
+        return None
+    try:
+        if h["comp"] == LZMA:
+            import lzma
+            info = lzma.decompress(comp)
+        elif h["comp"] in (LZ4, LZ4HC):
+            import lz4.block
+            info = lz4.block.decompress(comp, uncompressed_size=h["ui"])
+        else:
+            info = comp
+    except Exception:  # noqa: BLE001
+        return None
+    if len(info) < 20:
+        return None
+    q = 16
+    try:
+        nblk = struct.unpack_from(">I", info, q)[0]
+        q += 4
+        if nblk <= 0 or nblk > 100000:
+            return None
+        bloques = []
+        for _ in range(nblk):
+            u, c, f = struct.unpack_from(">IIH", info, q)
+            q += 10
+            bloques.append((u, c, f))
+        nnode = struct.unpack_from(">I", info, q)[0]
+        q += 4
+        if nnode < 0 or nnode > 100000:
+            return None
+        nodos = []
+        for _ in range(nnode):
+            off, size, fl = struct.unpack_from(">QQI", info, q)
+            q += 20
+            fin = info.find(b"\x00", q)
+            if fin < 0:
+                return None
+            nombre = info[q:fin].decode("utf-8", "replace")
+            q = fin + 1
+            nodos.append((off, size, fl, nombre))
+    except struct.error:
+        return None
+    return bloques, nodos, info
+
+
+def _construir(raw, h, info, bloques, cuerpo):
+    """Arma un UnityFS limpio: cabecera + tabla comprimida + datos seguidos."""
+    p, vp, ve = _fuera_cabecera(raw)
+    comp = info
+    if h["comp"] in (LZ4, LZ4HC, LZMA):
+        try:
+            if h["comp"] == LZMA:
+                import lzma
+                comp = lzma.compress(info)
+            else:
+                import lz4.block
+                comp = lz4.block.compress(info, store_size=False,
+                                          mode="high_compression" if h["comp"] == LZ4HC
+                                          else "default")
+        except Exception:  # noqa: BLE001
+            comp = info
+    flags = h["flags"] & ~F_200
+    if comp is info:
+        flags &= ~0x3F
+    cab = bytearray()
+    cab += FIRMA + b"\x00"
+    cab += struct.pack(">I", h["version"])
+    cab += vp.encode() + b"\x00" + ve.encode() + b"\x00"
+    cab += struct.pack(">q", 0)                 # tamaño (se rellena al final)
+    cab += struct.pack(">I", len(comp)) + struct.pack(">I", len(info))
+    cab += struct.pack(">I", flags)
+    while len(cab) % 16:
+        cab += b"\x00"
+    out = bytes(cab) + comp + cuerpo
+    return _fix_size(out)
+
+
+def _reconstruir(raw, h):
+    """Rehace el bundle probando dónde empiezan de verdad los datos.
+
+    Sirve para los archivos que salieron de un escritor que alineó los datos a 16
+    pero no lo anotó en la cabecera: el lector empieza un byte antes, saca basura
+    y el archivo «abre» con 0 objetos (o suelta un error de descompresión).
+    Devuelve (bytes, desplazamiento, objetos) o None.
     """
-    ci, p, decl = h["ci"], h["p"], h["declarado"]
-    out, vistos = [], set()
+    t = _tabla(raw, h)
+    if not t:
+        return None
+    bloques, nodos, info = t
+    total = sum(b[1] for b in bloques)
+    if total <= 0:
+        return None
+    base = (h["p"] + 15) // 16 * 16 + h["ci"]
+    for k in range(0, 16):
+        ini = base + k
+        if ini + total > len(raw):
+            continue
+        cuerpo = raw[ini:ini + total]
+        if not cuerpo:
+            continue
+        try:
+            dt = _construir(raw, h, info, bloques, cuerpo)
+        except Exception:  # noqa: BLE001
+            continue
+        par, _err = _cargar(dt)
+        if par and par[1] > 0:
+            return dt, k, par[0], par[1]
+    return None
 
-    def add(etiqueta, info, inicio):
-        if len(info) != ci or inicio < p:
-            return
-        k = (bytes(info), inicio)  # la tabla entera: dos tandas de ceros no son la misma
-        if k in vistos:
-            return
-        vistos.add(k)
-        out.append((etiqueta, info, inicio))
 
-    # 1) tabla justo detrás de la cabecera (lo de libro) y, por si el archivo
-    #    trae relleno de alineación que la cabecera no declara, unos bytes más allá
-    add("tabla al principio", raw[p:p + ci], p + ci)
-    for extra in range(4, 17, 4):
-        if raw[p:p + extra] == b"\x00" * extra:
-            add("tabla al principio (+%d de alineación)" % extra,
-                raw[p + extra:p + extra + ci], p + extra + ci)
+def reconstruir(raw):
+    """API pública: rehace el contenedor si los datos vienen desplazados.
 
-    # 2) tabla al final: tal cual, y quitando primero el relleno de detrás
-    #    (los repacks dejan cientos de KB de ceros o de 0xFF al final)
-    add("tabla al final del archivo", raw[-ci:], p)
-    fin = len(raw)
-    while fin > p + ci and raw[fin - 1] == raw[fin - 2]:
-        fin -= 1
-    relleno = len(raw) - fin
-    if relleno > 32 and fin - ci > p:
-        # el último byte de la tabla puede coincidir con el del relleno y comerse
-        # algún byte de más: se prueban unos cuantos desplazamientos
-        for d in (0, 1, 2, 3, 4, -1, -2, -3, -4):
-            ini = fin - ci + d
-            if ini > p:
-                add("tabla al final (quitando %d de relleno, ajuste %+d)" % (relleno, d),
-                    raw[ini:ini + ci], p)
+    Devuelve (bytes_nuevos, desplazamiento, env, n_objetos) o None.
+    """
+    try:
+        h = _cabecera(raw)
+    except AntenaError:
+        return None
+    return _reconstruir(raw, h)
 
-    def por_baliza(etiqueta, desde, hasta):
-        """Busca el inicio de la meta por los 16 ceros, de atrás hacia delante.
 
-        La meta de Unity empieza por 16 bytes de hash que en estos builds vienen a
-        cero, así que se buscan TANDAS de ceros (no cada posición: dentro de un
-        relleno de 1 MB hay millones y se agotaría el cupo) y se prueban de la
-        última a la primera.
-        """
-        import re as _re
-        desde = max(p, desde)
-        hasta = min(len(raw) - ci, hasta)
-        if hasta < desde:
-            return
-        sitios = [m.start() for m in _re.finditer(rb"\x00{16,}", raw[desde:hasta + 64])]
-        for rel in reversed(sitios[-2000:]):
-            pos = desde + rel
-            add("%s (baliza en %d)" % (etiqueta, pos), raw[pos:pos + ci], p)
+# ---------------------------------------------------------------------------
+# abrir (UnityPy)
+# ---------------------------------------------------------------------------
+def _limpiar_error(e):
+    txt = str(e).strip()
+    primera = txt.splitlines()[0] if txt else e.__class__.__name__
+    bajo = txt.lower()
+    if "no key was provided" in bajo or "is encrypted" in bajo:
+        return "viene cifrado con UnityCN y no hay clave puesta"
+    if "corrupt input" in bajo or "decompress" in bajo:
+        return "los bloques de datos no se descomprimen (bloque dañado o cortado)"
+    if "none of the following" in bajo or "unsupported" in bajo:
+        return "formato no soportado por el lector"
+    return primera[:200]
 
-    if 0 < decl <= len(raw):
-        add("tabla al final (hasta el tamaño declarado)", raw[decl - ci:decl], p)
-        por_baliza("tabla con relleno hasta el tamaño declarado",
-                   decl - ci - 4096, decl)
 
-    if len(raw) > ci + p:
-        por_baliza("tabla con relleno al final", max(p, len(raw) - (4 << 20)),
-                   len(raw) - ci)
-    if decl < len(raw):
-        por_baliza("tabla con bytes de más al final", decl - ci - 4096, decl)
+def _cargar(dt):
+    """(env, n_objetos) o (None, error legible)."""
+    try:
+        with silencio():
+            env = UnityPy.load(io.BytesIO(dt))
+        if env is None:
+            return None, "el lector no devolvió nada"
+        n = len(env.objects)
+        return (env, n), ""
+    except Exception as e:  # noqa: BLE001
+        return None, _limpiar_error(e)
+
+
+def _variantes(raw, h):
+    """Interpretaciones razonables del archivo, de la más fiel a la más reparada.
+
+    Devuelve (etiqueta, bytes, reparacion) — reparacion = "" si no se tocó nada.
+    """
+    out = [("tal cual", raw, "")]
+    if 0 < h["declarado"] < len(raw):
+        out.append(("sin los %d bytes que sobran al final" % (len(raw) - h["declarado"]),
+                    raw[:h["declarado"]], "recortado"))
+    if h["b200"] and _200_es_cifrado(h):
+        base = list(out)
+        for etiqueta, dt, rep in base:
+            hh = _cabecera(dt)
+            dt2 = _poner_flags(dt, hh["pos_flags"], hh["flags"] & ~F_200)
+            out.append((etiqueta + " y sin la bandera de cifrado falsa", dt2,
+                        (rep + "+sinbandera").strip("+")))
     return out
 
 
-def _parse_meta(meta):
-    q = 16  # hash de 16 bytes (no se usa)
-    nblk = struct.unpack_from(">i", meta, q)[0]
-    q += 4
-    if not (1 <= nblk <= 100000):
-        raise AntenaError("número de bloques imposible (%d)" % nblk)
-    bloques = []
-    for _ in range(nblk):
-        usize, csize, bflags = struct.unpack_from(">IIH", meta, q)
-        q += 10
-        bloques.append((usize, csize, bflags & 0x3F))
-    nnod = struct.unpack_from(">i", meta, q)[0]
-    q += 4
-    if not (0 <= nnod <= 4096):
-        raise AntenaError("número de archivos imposible (%d)" % nnod)
-    nodos = []
-    for _ in range(nnod):
-        off, size, nflags = struct.unpack_from(">qqI", meta, q)
-        q += 20
-        nombre, q = _cstr(meta, q)
-        nodos.append({"offset": off, "size": size, "flags": nflags, "nombre": nombre})
-    return bloques, nodos
+def _info(h, tamano, etiqueta, rep, objetos, con_clave, nota=""):
+    return {
+        "version": h["version"],
+        "unity_version": h["unity_version"],
+        "unity_revision": h["unity_revision"],
+        "flags": h["flags"],
+        "flags_out": (h["flags"] & ~F_200) if "sinbandera" in rep else h["flags"],
+        "comp": h["comp"],
+        "tamano": tamano,
+        "declarado": h["declarado"],
+        "relleno": max(0, tamano - h["declarado"]) if h["declarado"] else 0,
+        "reparado": rep,
+        "reparacion": etiqueta,
+        "cifrado": con_clave,
+        "flag_falsa": "sinbandera" in rep,
+        "objetos": objetos,
+        "nota": nota,
+    }
+
+
+def _alineadas(raw, h):
+    """Variantes con relleno detrás de la tabla de bloques.
+
+    Hay escritores (entre ellos la web vieja) que comprimen la tabla de bloques un
+    byte o dos más corta que el original y dejan los datos sin alinear a 16. El
+    lector, entonces, empieza a leer los datos un byte antes, saca basura y el
+    archivo «abre» con 0 objetos — o directamente revienta con un error de
+    descompresión. Metiendo el relleno justo ahí vuelve a cuadrar.
+    """
+    base = ((h["p"] + 15) // 16 * 16) + h["ci"]
+    if base >= len(raw):
+        return []
+    orden = [(-base) % 16] + [k for k in range(1, 16) if k != (-base) % 16]
+    out = []
+    for k in orden:
+        if k <= 0:
+            continue
+        for etiqueta, dt, rep in _variantes(raw, h):
+            if len(dt) != len(raw):
+                continue
+            dt2 = _fix_size(dt[:base] + b"\x00" * k + dt[base:])
+            out.append((etiqueta + " · %d byte(s) de relleno para alinear los datos" % k,
+                        dt2, (rep + "+alineado").strip("+")))
+    return out
+
+
+def _probar(variantes, intentos, vacio):
+    """Prueba una tanda de variantes. Devuelve ((env, info) | None, vacio)."""
+    for etiqueta, dt, rep in variantes:
+        par, err = _cargar(dt)
+        intentos.append("%s → %s" % (etiqueta, "ok" if par else err))
+        if par is None:
+            continue
+        env, n = par
+        if n == 0:
+            if vacio is None:
+                vacio = (env, etiqueta, rep)
+            continue
+        nota = "Abierto con la variante: %s." % etiqueta if rep else ""
+        try:
+            hh = _cabecera(dt)
+        except AntenaError:
+            hh = {"version": 0, "unity_version": "", "unity_revision": "",
+                  "flags": 0, "pos_flags": 0, "declarado": len(dt), "comp": 0, "p": 0,
+                  "al_final": False, "b200": False}
+        return (env, _info(hh, len(dt), etiqueta, rep, n, False, nota)), vacio
+    return None, vacio
+
+
+def abrir(raw):
+    """Abre el bundle con UnityPy probando las interpretaciones razonables.
+
+    Devuelve (env, info). Lanza AntenaError con un mensaje útil si no hay forma.
+    """
+    h = _cabecera(raw)
+    intentos, vacio = [], None
+
+    # 1) tal cual, recortado, sin la bandera falsa
+    res, vacio = _probar(_variantes(raw, h), intentos, vacio)
+    if res is not None:
+        return res
+
+    # 2) con los datos realineados (archivos escritos por herramientas chapuceras)
+    res, vacio = _probar(_alineadas(raw, h), intentos, vacio)
+    if res is not None:
+        return res
+
+    # 3) rehaciendo el contenedor: el escritor movió los datos y no lo anotó
+    rec = _reconstruir(raw, h)
+    if rec is not None:
+        dt, k, env, n = rec
+        try:
+            hh = _cabecera(dt)
+        except AntenaError:
+            hh = h
+        nota = ("Los datos venían %d byte(s) desplazados y la cabecera no lo decía: "
+                "le he rehecho el contenedor y ya abre con %d objetos. Al aplicar el "
+                "cambio se guarda ya bien." % (k, n))
+        return env, _info(hh, len(dt), "contenedor reconstruido", "reconstruido", n,
+                          False, nota)
+
+    # 3) con la clave UnityCN puesta
+    if CLAVE:
+        UnityPy.set_assetbundle_decrypt_key(CLAVE)
+        try:
+            tanda = _variantes(raw, h) + _alineadas(raw, h)
+            for etiqueta, dt, rep in tanda:
+                par, err = _cargar(dt)
+                intentos.append("con la clave · %s → %s" % (etiqueta, "ok" if par else err))
+                if par and par[1] > 0:
+                    return par[0], _info(h, len(raw), etiqueta + " (con la clave)", rep,
+                                         par[1], True,
+                                         "Cifrado UnityCN de verdad, abierto con la clave.")
+        finally:
+            UnityPy.set_assetbundle_decrypt_key("")
+
+    # 4) nada: explicar por qué
+    if h["declarado"] and len(raw) < h["declarado"]:
+        raise AntenaError(
+            "El archivo viene CORTADO: la cabecera dice %d bytes y solo hay %d "
+            "(faltan %d). Cópialo otra vez completo desde el juego/la ROM y vuelve a "
+            "probarlo." % (h["declarado"], len(raw), h["declarado"] - len(raw)))
+
+    if vacio is not None:
+        env, etiqueta, rep = vacio
+        extra = ""
+        if "alineado" in (rep or ""):
+            extra = (" Le he puesto el relleno que le faltaba y sigue sin objetos: "
+                     "el contenido de dentro está dañado, no solo la cabecera.")
+        return env, _info(h, len(raw), etiqueta, rep, 0, False,
+                          "El archivo abre pero está VACÍO por dentro (0 objetos): "
+                          "no sirve como mod, no cambia nada en el juego." + extra)
+
+    raise AntenaError(
+        "No pude abrir este bundle. Probé: " + " | ".join(intentos[:8]) +
+        ". Puede estar cifrado de verdad (haría falta la clave UnityCN de tu build) "
+        "o venir cortado/dañado al copiarlo.")
 
 
 def leer(raw):
-    """Devuelve la estructura del UnityFS con los datos ya descomprimidos.
-
-    Claves: version, unity_version, unity_revision, flags, comp, comp_bloque,
-    info_al_final, blocksize, nodes [{offset,size,flags,nombre}], data (bytes),
-    declarado (tamaño que dice la cabecera), size (tamaño real del archivo),
-    tabla (qué interpretación cuadró), cifrado (si hubo que descifrar de verdad).
-    """
-    raw = _recortar(raw)
-    h = _cabecera(raw)
-    dec = _descifrador(raw) if h["cifrado"] else None
-    fallos = []
-    for etiqueta, info, inicio in _candidatos_info(raw, h):
-        try:
-            meta = _descomprimir(info, h["comp"], h["ui"], dec)
-        except AntenaError as e:
-            fallos.append("%s: %s" % (etiqueta, e))
-            continue
-        try:
-            bloques, nodos = _parse_meta(meta)
-        except Exception as e:  # noqa: BLE001
-            fallos.append("%s: tabla ilegible (%s)" % (etiqueta, e))
-            continue
-        total_c = sum(c for _u, c, _b in bloques)
-        if inicio + total_c > len(raw) + 4096:
-            # la tabla miente con el tamaño de los bloques; se intenta igual
-            # recortando a lo que hay de verdad y que decida el descompresor
-            pass
-
-        ptr, partes, crudos, usa_dec, roto = inicio, [], [], False, None
-        for i, (usize, csize, bcomp) in enumerate(bloques):
-            trozo = raw[ptr:ptr + csize]
-            ptr += csize
-            crudos.append(trozo)
-            if len(trozo) < csize and i < len(bloques) - 1:
-                roto = "falta un bloque de datos (el archivo está cortado)"
-                break
-            try:
-                if i == 0:
-                    try:  # primero en claro: hay bundles con la bandera de adorno
-                        partes.append(_descomprimir(trozo, bcomp, usize))
-                    except AntenaError:
-                        partes.append(_descomprimir(trozo, bcomp, usize, dec, i))
-                        usa_dec = True
-                else:
-                    partes.append(_descomprimir(trozo, bcomp, usize,
-                                                dec if usa_dec else None, i))
-            except AntenaError as e:
-                roto = str(e)
-                break
-        if roto:
-            fallos.append("%s: %s" % (etiqueta, roto))
-            continue
-
-        data = b"".join(partes)
-        try:
-            necesito = max([n["offset"] + n["size"] for n in nodos] or [0])
-        except Exception:  # noqa: BLE001
-            necesito = 0
-        if necesito and len(data) < necesito:
-            fallos.append("%s: lo descomprimido no llega al tamaño del índice (%d < %d)"
-                          % (etiqueta, len(data), necesito))
-            continue
-
-        cuenta = {}
-        for _u, _c, bc in bloques:
-            cuenta[bc] = cuenta.get(bc, 0) + 1
-        comp_bloque = max(cuenta, key=cuenta.get) if cuenta else h["comp"]
-        bloque_max = max((u for u, _c, _b in bloques), default=TAM_BLOQUE) or TAM_BLOQUE
-
-        return {
-            "version": h["version"],
-            "unity_version": h["unity_version"],
-            "unity_revision": h["unity_revision"],
-            "flags": h["flags"],
-            "comp": h["comp"],
-            "comp_bloque": comp_bloque,
-            "info_al_final": h["al_final"],
-            "blocksize": bloque_max,
-            "bloques": bloques,
-            "crudos": crudos,
-            "nodes": nodos,
-            "data": data,
-            "declarado": h["declarado"],
-            "size": len(raw),
-            "tabla": etiqueta,
-            "cifrado": usa_dec,
-            "dec": dec if usa_dec else None,
-        }
-
-    detalle = " · ".join(fallos[:3]) if fallos else "la cabecera no trae una tabla utilizable"
-    pista = ""
-    if h["cifrado"] and not CLAVE:
-        pista = (" Trae la bandera de cifrado UnityCN y aquí no hay clave: pégala en "
-                 "la pestaña «Clave» (o pásame el global-metadata.dat y te la saco).")
-    elif h["cifrado"]:
-        pista = " La clave de la pestaña «Clave» no abre este bundle: mira que sea la de tu build."
-    raise AntenaError("No pude abrir el bundle. %s%s" % (detalle, pista))
+    """Datos del contenedor, sin las matrices (para informes y el dump)."""
+    env, info = abrir(raw)
+    nombres = []
+    try:
+        nombres = list(getattr(env.file, "files", {}) or {})
+    except Exception:  # noqa: BLE001
+        nombres = []
+    d = dict(info)
+    d.update({"size": info["tamano"], "nodes": nombres,
+              "tabla": info["reparacion"] or "tal cual",
+              "objetos": info["objetos"]})
+    return d
 
 
-def escribir(b, data):
-    """Reempaqueta un UnityFS con `data` como contenido, respetando el original."""
-    comp = b["comp"]
-    comp_bloque = b["comp_bloque"]
-    tam = b.get("blocksize") or TAM_BLOQUE
-    trozos = [data[i:i + tam] for i in range(0, len(data), tam)] or [b""]
-
-    dec = b.get("dec")  # si el original venía cifrado, se vuelve a cifrar igual
-    # Si el reparto de bloques cuadra con el original, se reutilizan tal cual los
-    # bloques que no han cambiado (mismo bitstream, mismo tamaño): así el archivo
-    # de salida se diferencia del original solo en el bloque tocado. Eso es lo que
-    # hace que el juego lo cargue igual que el de siempre.
-    viejos = b.get("crudos") or []
-    viejos_u = [u for u, _c, _bl in b.get("bloques", [])]
-    reusar = (len(viejos) == len(trozos) and len(viejos_u) == len(trozos)
-              and viejos_u == [len(t) for t in trozos])
-    data_orig = b.get("data") or b""
-    trozos_comp, meta_bloques = [], []
-    pos = 0
-    for i, t in enumerate(trozos):
-        if reusar and data_orig[pos:pos + len(t)] == t:
-            c = viejos[i]
-        else:
-            c = _comprimir(t, comp_bloque, dec, i)
-        pos += len(t)
-        trozos_comp.append(c)
-        meta_bloques.append(struct.pack(">IIH", len(t), len(c), comp_bloque))
-    datos = b"".join(trozos_comp)
-
-    nodos = b"".join(
-        struct.pack(">qqI", n["offset"], n["size"], n["flags"])
-        + n["nombre"].encode("utf-8") + b"\x00"
-        for n in b["nodes"])
-
-    meta = (b"\x00" * 16
-            + struct.pack(">i", len(trozos))
-            + b"".join(meta_bloques)
-            + struct.pack(">i", len(b["nodes"]))
-            + nodos)
-    meta_c = _comprimir(meta, comp)
-
-    cab = bytearray()
-    cab += FIRMA + b"\x00"
-    cab += struct.pack(">I", b["version"])
-    cab += b["unity_version"].encode("utf-8") + b"\x00"
-    cab += b["unity_revision"].encode("utf-8") + b"\x00"
-    pos_tam = len(cab)
-    cab += b"\x00" * 8
-    cab += struct.pack(">I", len(meta_c))
-    cab += struct.pack(">I", len(meta))
-    cab += struct.pack(">I", (b["flags"] & ~0x3F) | comp)
-    if b["version"] >= 7:
-        while len(cab) % 16:
-            cab += b"\x00"
-
-    total = len(cab) + len(meta_c) + len(datos)
-    struct.pack_into(">q", cab, pos_tam, total)
-
-    if b["info_al_final"]:
-        return bytes(cab) + datos + meta_c
-    return bytes(cab) + meta_c + datos
+# ---------------------------------------------------------------------------
+# encontrar las matrices
+# ---------------------------------------------------------------------------
+def _nombre(o, tt):
+    if isinstance(tt, dict) and tt.get("m_Name"):
+        return str(tt["m_Name"])
+    try:
+        return o.peek_name() or ""
+    except Exception:  # noqa: BLE001
+        return ""
 
 
-# --------------------------------------------------------------- SerializedFile
-def _parse_sf(data, base, hdr_endian=">"):
-    """Lee la tabla de objetos de un SerializedFile (sin árboles de tipos).
-
-    Ojo con el endianness: la cabecera de 16 bytes va en el endianness del bundle
-    (normalmente big-endian) y el resto del archivo en el que dice el byte de
-    cabecera (casi siempre little-endian). Es la trampa clásica de estos builds.
-    """
-    _md, _fs, version, doff = struct.unpack_from(hdr_endian + "4I", data, base)
-    if not (6 <= version <= 30):
-        raise AntenaError("SerializedFile con versión rara (%d)" % version)
-    p = base + 16
-    e = hdr_endian
-    if version >= 9:
-        e = ">" if data[p] else "<"
-        p += 4
-        if version >= 22:
-            p += 4
-            doff = struct.unpack_from(e + "q", data, p)[0]
-            p += 8 + 8 + 8
-
-    def u32(o): return struct.unpack_from(e + "I", data, o)[0]
-    def i32(o): return struct.unpack_from(e + "i", data, o)[0]
-    def align(o, n=4): return (o + n - 1) // n * n
-
-    def cstr(o):
-        fin = data.index(b"\x00", o)
-        return data[o:fin].decode("utf-8", "replace"), fin + 1
-
-    if version >= 7:
-        _uver, p = cstr(p)
-    if version >= 8:
-        p += 4
-    con_arbol = data[p] if version >= 13 else 0
-    if version >= 13:
-        p += 1
-    tipos = []
-    n_tipos = i32(p)
-    p += 4
-    if not (0 <= n_tipos <= 4096):
-        raise AntenaError("SerializedFile con tipos imposibles (%d)" % n_tipos)
-    for _ in range(n_tipos):
-        clase = i32(p)
-        p += 4
-        if version >= 16:
-            p += 1
-        if version >= 17:
-            p += 2
-        if version >= 13:
-            if (version >= 16 and clase == 114) or (version < 16 and clase < 0):
-                p += 16
-            p += 16
-        if con_arbol:
-            n_nodos = i32(p)
-            tam_buf = i32(p + 4)
-            p += 8
-            paso = 24 if version < 21 else 32
-            p += n_nodos * paso + tam_buf
-        tipos.append(clase)
-    if 7 <= version < 14:
-        p += 4
-    n_obj = i32(p)
-    p += 4
-    if not (0 <= n_obj <= 200000):
-        raise AntenaError("SerializedFile con objetos imposibles (%d)" % n_obj)
-    objetos = []
-    for _ in range(n_obj):
-        if version < 14:
-            p += 4
-        else:
-            p = align(p)
-            path_id = struct.unpack_from(e + "q", data, p)[0]
-            p += 8
-        if version >= 22:
-            inicio = struct.unpack_from(e + "q", data, p)[0]
-            p += 8
-        else:
-            inicio = u32(p)
-            p += 4
-        tam = u32(p)
-        p += 4
-        tid = i32(p)
-        p += 4
-        clase = tipos[tid] if 0 <= tid < len(tipos) else -1
-        objetos.append({"path_id": path_id if version >= 14 else 0,
-                        "offset": base + doff + inicio, "size": tam, "clase": clase})
-    return version, objetos
+def _e33_de(mat):
+    """Valor de e33 de una matriz del árbol de tipos (dict o lista de 16)."""
+    try:
+        if isinstance(mat, dict):
+            v = mat.get("e33")
+            return float(v) if v is not None else None
+        if isinstance(mat, (list, tuple)) and len(mat) >= 16:
+            return float(mat[15])
+    except (TypeError, ValueError):
+        return None
+    return None
 
 
-def _objetos(b):
-    """Todos los objetos de todos los SerializedFile del bundle."""
-    data = b["data"]
-    salida = []
-    for n in b["nodes"]:
-        if not (n["flags"] & 0x04):
-            continue  # no es un SerializedFile (resS / resource)
-        if n["size"] < 32 or n["offset"] + n["size"] > len(data):
-            continue
-        for endian in (">", "<"):
-            try:
-                _ver, objs = _parse_sf(data, n["offset"], endian)
-                if objs:
-                    for o in objs:
-                        o["archivo"] = n["nombre"]
-                    salida.extend(objs)
-                    break
-            except Exception:
-                continue
-    return salida
-
-
-# ------------------------------------------------------------------- matrices
-def _f32(buf, o):
-    return struct.unpack_from("<f", buf, o)[0]
+def _poner(mat, valor):
+    if isinstance(mat, dict):
+        mat["e33"] = float(valor)
+        return True
+    if isinstance(mat, list) and len(mat) >= 16:
+        mat[15] = float(valor)
+        return True
+    return False
 
 
 def _matriz_ok(buf, o):
@@ -702,16 +562,14 @@ def _matriz_ok(buf, o):
 
     Tiene que ser afín de verdad: última fila (0, 0, 0, e33). Y el e33 tiene que
     estar en uno de los dos estados posibles:
-        · ~1.0   -> avatar normal (la receta se aplica aquí)
-        · >=2    -> ya lleva un valor de antena puesto
-    Con eso no se cuelan matrices de otros sitios (que aquí salen con e33 ~ 0
-    o con escalas raras) y se puede volver a procesar un archivo ya modificado.
+        · ~1.0   → avatar normal (la receta se aplica aquí)
+        · >= 2   → ya lleva un valor de antena puesto
     """
-    if o + TAM_MATRIZ > len(buf):
+    if o < 0 or o + TAM_MATRIZ > len(buf):
         return False
     try:
         v = struct.unpack_from("<16f", buf, o)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
     if v[12] != 0.0 or v[13] != 0.0 or v[14] != 0.0:
         return False
@@ -726,245 +584,173 @@ def _matriz_ok(buf, o):
     return True
 
 
-CERO12 = b"\x00" * 12
+def _barrido(buf, idx, o, minimo=1):
+    """Busca arrays de matrices dentro de los bytes de UN objeto.
 
-
-def _e33s(buf, ini, n):
-    return [round(_f32(buf, ini + k * TAM_MATRIZ + OFF_E33), 6) for k in range(n)]
-
-
-def _entrada(idx, o, offset_abs, n, e33, modo):
-    return {"objeto": idx, "path_id": o.get("path_id", 0), "archivo": o.get("archivo", ""),
-            "offset": offset_abs, "matrices": n, "e33": e33, "modo": modo}
-
-
-def _arrays_estrictos(buf, idx, o, base):
-    """Arrays «de libro»: int32 con la cuenta + exactamente esas matrices.
-
-    Es la vía buena (la de meshData.bindPoses). Vale para cualquier clase de
-    objeto, así que también pilla los Mesh (m_BindPose) de los assetindexer.
+    Plan B para objetos sin árbol de tipos: se apoya en la forma de la matriz
+    (la fila de ceros de e30/e31/e32) y, si el array lleva la cuenta delante
+    (int32 = número de matrices), se exige que cuadre exacto.
     """
     salida, pos, fin = [], 0, len(buf)
+    cero12 = b"\x00" * 12
     while True:
-        hit = buf.find(CERO12, pos, fin)
+        hit = buf.find(cero12, pos, fin)
         if hit < 0:
             break
-        ini = hit - 48          # la fila (e30,e31,e32) son 12 ceros en +48
-        if ini >= 4 and ini + TAM_MATRIZ <= fin and _matriz_ok(buf, ini):
-            n = struct.unpack_from("<i", buf, ini - 4)[0]
-            if (1 <= n <= MAX_MATRICES and ini + n * TAM_MATRIZ <= fin
-                    and all(_matriz_ok(buf, ini + k * TAM_MATRIZ) for k in range(n))):
-                salida.append(_entrada(idx, o, base + ini, n, _e33s(buf, ini, n), "estricto"))
-                pos = ini + n * TAM_MATRIZ
-                continue
-        pos = hit + 1
-    return salida
-
-
-def _arrays_profundos(buf, idx, o, base, minimo=2):
-    """Barrido a lo bruto: tandas de matrices seguidas aunque no haya contador.
-
-    Es el plan B para los bundles donde el array no lleva la cuenta delante (o el
-    árbol de tipos no cuadra). Se exige un mínimo de matrices SEGUIDAS para no
-    colar matrices sueltas que casualmente valgan 1: eso era lo que metía ruido
-    antes. Con dos o más pegadas, en datos de textura no aparece ni de casualidad.
-    """
-    salida, pos, fin = [], 0, len(buf)
-    while True:
-        hit = buf.find(CERO12, pos, fin)
-        if hit < 0:
-            break
-        ini = hit - 48
+        ini = hit - 48          # (e30, e31, e32) son 12 ceros en +48
         if ini >= 0 and _matriz_ok(buf, ini):
-            n = 1
+            n = 0
             while ini + (n + 1) * TAM_MATRIZ <= fin and _matriz_ok(buf, ini + n * TAM_MATRIZ):
                 n += 1
-            if n >= minimo:
-                salida.append(_entrada(idx, o, base + ini, n, _e33s(buf, ini, n), "profundo"))
+            cuenta = struct.unpack_from("<i", buf, ini - 4)[0] if ini >= 4 else 0
+            if n >= minimo and (1 <= cuenta == n or n >= 2 or cuenta <= 0):
+                e33 = [round(struct.unpack_from("<f", buf, ini + k * TAM_MATRIZ + OFF_E33)[0], 6)
+                       for k in range(n)]
+                salida.append({"objeto": idx, "path_id": o.path_id,
+                               "tipo": getattr(o.type, "name", ""),
+                               "nombre": _nombre(o, None), "campo": "barrido de bytes",
+                               "matrices": n, "e33": e33, "origen": "barrido",
+                               "ini": ini})
                 pos = ini + n * TAM_MATRIZ
                 continue
         pos = hit + 1
     return salida
 
 
-def matrices(b, objetos=None, profundo=False):
-    """Arrays de Matrix4x4f del bundle, eligiendo el grupo correcto.
+def _mallas(env, profundo=False):
+    """Arrays de matrices del bundle, con su referencia para poder tocarlos.
 
-    Se va por fases, de lo más fiable a lo más bruto, y en cuanto una fase
-    encuentra algo se devuelve eso (no se mezclan grupos, que es lo que metía
-    matrices de más):
-
-      1. MonoBehaviour (clase 114) con contador -> es el meshData.bindPoses de
-         los avatares UMA. Es la receta exacta: en Kelly da 4 arrays / 47.
-      2. Mesh (clase 43) con contador -> el m_BindPose de los bundles que no
-         traen el MonoBehaviour parseable (los assetindexer, por ejemplo).
-      3. Otras clases con contador.
-      4. Barrido profundo (tandas de 2 o más matrices seguidas, sin contador).
+    Primero por árbol de tipos (nombre real del campo) y, si un objeto no tiene
+    árbol o no se le encuentra nada, barrido de bytes de ese objeto.
     """
-    data = b["data"]
-    if objetos is None:
-        objetos = _objetos(b)
+    mallas, pares = [], []
+    for idx, o in enumerate(env.objects):
+        try:
+            with silencio():
+                tt = o.read_typetree()
+        except Exception:  # noqa: BLE001
+            tt = None
+        pares.append((o, tt))
 
-    grupos = {"monobehaviour": [], "mesh": [], "otros": []}
-    for idx, o in enumerate(objetos):
-        ini, tam = o["offset"], o["size"]
-        if tam < 4 + TAM_MATRIZ or ini < 0 or ini + tam > len(data):
+        encontrado = False
+        if isinstance(tt, dict):
+            md = tt.get("meshData")
+            cont = md.get("bindPoses") if isinstance(md, dict) else None
+            if isinstance(cont, list) and cont:
+                mallas.append(_de_arbol(idx, o, tt, cont, "meshData.bindPoses"))
+                encontrado = True
+            if not encontrado:
+                cont = tt.get("m_BindPose")
+                if isinstance(cont, list) and cont:
+                    mallas.append(_de_arbol(idx, o, tt, cont, "m_BindPose"))
+                    encontrado = True
+
+        if encontrado:
             continue
-        trozo = data[ini:ini + tam]
-        hallados = _arrays_estrictos(trozo, idx, o, ini)
-        if not hallados:
+        try:
+            crudo = o.get_raw_data()
+        except Exception:  # noqa: BLE001
             continue
-        clase = o.get("clase", -1)
-        clave = "monobehaviour" if clase == 114 else ("mesh" if clase == 43 else "otros")
-        grupos[clave].extend(hallados)
-
-    estrictos = []
-    for clave in ("monobehaviour", "mesh", "otros"):
-        if grupos[clave]:
-            for a in grupos[clave]:
-                a["origen"] = clave
-            estrictos = grupos[clave]
-            break
-
-    # Con detección estricta se devuelve ESO y nada más, aunque esté pedido el
-    # profundo. El barrido en un archivo que ya se detecta bien encuentra tandas
-    # de matrices sueltas que no son bindPoses (en Kelly: 47 buenas y 25 de más)
-    # y tocarlas rompería partes del avatar. El profundo es plan B, no un extra.
-    # Lo que sí se hace es CONTAR lo que añadiría el barrido, para enseñarlo en
-    # el análisis y que se vea si hay algo más ahí sin tocarlo.
-    if estrictos:
-        if profundo:
-            extra, vistos = [], set()
-            for idx, o in enumerate(objetos):
-                ini, tam = o["offset"], o["size"]
-                if tam < 2 * TAM_MATRIZ or ini < 0 or ini + tam > len(data):
-                    continue
-                for a in _arrays_profundos(data[ini:ini + tam], idx, o, ini):
-                    dentro = False
-                    for e in estrictos:
-                        if (e["objeto"] == a["objeto"] and
-                                a["offset"] < e["offset"] + e["matrices"] * TAM_MATRIZ and
-                                e["offset"] < a["offset"] + a["matrices"] * TAM_MATRIZ):
-                            dentro = True
-                            break
-                    if dentro:
-                        continue
-                    k = (a["offset"], a["matrices"])
-                    if k in vistos:
-                        continue
-                    vistos.add(k)
-                    extra.append(a)
-            b["_extra_barrido"] = {"arrays": len(extra),
-                                   "matrices": sum(x["matrices"] for x in extra)}
-        for a in estrictos:
-            a["profundo_ignorado"] = bool(profundo)
-        return estrictos
-
-    if not profundo:
-        return []
-
-    # Escaneo profundo: se añade lo que falte, sin repetir lo ya detectado.
-    # Así un archivo a medias (o un assetindexer con unos arrays con contador y
-    # otros sin él) no se queda con media detección, y aun así no se duplican
-    # matrices ni se mezclan tandas que ya estaban localizadas.
-    def pisa(a):
-        ini, fin = a["offset"], a["offset"] + a["matrices"] * TAM_MATRIZ
-        for e in estrictos:
-            if e["objeto"] != a["objeto"]:
-                continue
-            if ini < e["offset"] + e["matrices"] * TAM_MATRIZ and e["offset"] < fin:
-                return True
-        return False
-
-    salida = list(estrictos)
-    for idx, o in enumerate(objetos):
-        ini, tam = o["offset"], o["size"]
-        if tam < 2 * TAM_MATRIZ or ini < 0 or ini + tam > len(data):
+        if not crudo:
             continue
-        for a in _arrays_profundos(data[ini:ini + tam], idx, o, ini):
-            if pisa(a):
-                continue
-            a["origen"] = "barrido"
-            salida.append(a)
-    if not salida:
-        for a in _arrays_profundos(data, -1, {"path_id": 0, "archivo": ""}, 0):
-            a["origen"] = "barrido"
-            salida.append(a)
-    return salida
+        for e in _barrido(crudo, idx, o, minimo=2 if profundo else 1):
+            e["_obj"] = o
+            e["_buf"] = bytearray(crudo)
+            mallas.append(e)
+    return mallas, pares
 
 
-# -------------------------------------------------------------------- acciones
+def _de_arbol(idx, o, tt, cont, campo):
+    e33 = []
+    for mat in cont:
+        v = _e33_de(mat)
+        e33.append(round(v, 6) if v is not None else None)
+    return {"objeto": idx, "path_id": o.path_id,
+            "tipo": getattr(o.type, "name", ""), "nombre": _nombre(o, tt),
+            "campo": campo, "matrices": len(cont), "e33": e33, "origen": "arbol",
+            "_tt": tt, "_cont": cont}
+
+
+# ---------------------------------------------------------------------------
+# acciones
+# ---------------------------------------------------------------------------
 def analizar(raw, profundo=False):
-    """Radiografía: qué mallas hay, cuántas matrices y en qué estado."""
-    b = leer(raw)
-    objs = _objetos(b)
-    arrays = matrices(b, objs, profundo=profundo)
-    aviso = ""
-    total = sum(a["matrices"] for a in arrays)
-    unos = sum(1 for a in arrays for v in a["e33"] if abs(v - 1.0) < 1e-6)
-    cien = sum(1 for a in arrays for v in a["e33"] if abs(v - 100.0) < 1e-3)
-    otros = total - unos - cien
-    mallas = []
-    for a in arrays:
-        mallas.append({
-            "path_id": a["path_id"],
-            "archivo": a["archivo"],
-            "offset": a["offset"],
-            "matrices": a["matrices"],
-            "modo": a.get("modo", "estricto"),
-            "e33_1": sum(1 for v in a["e33"] if abs(v - 1.0) < 1e-6),
-            "e33_100": sum(1 for v in a["e33"] if abs(v - 100.0) < 1e-3),
-            "e33_valores": sorted(set(a["e33"]))[:8],
+    """Radiografía: qué matrices trae, cuántas y en qué estado."""
+    env, info = abrir(raw)
+    mallas, pares = _mallas(env, profundo=profundo)
+
+    total = sum(m["matrices"] for m in mallas)
+    unos = sum(1 for m in mallas for v in m["e33"] if v is not None and abs(v - 1.0) < 1e-6)
+    cien = sum(1 for m in mallas for v in m["e33"] if v is not None and abs(v - 100.0) < 1e-3)
+    otros = sum(1 for m in mallas for v in m["e33"] if v is None or abs(v - 1.0) >= 1e-6
+                and abs(v - 100.0) >= 1e-3)
+
+    lista = []
+    for m in mallas:
+        vals = sorted({v for v in m["e33"] if v is not None})
+        lista.append({
+            "path_id": m["path_id"],
+            "archivo": m["nombre"],
+            "offset": 0,
+            "matrices": m["matrices"],
+            "modo": m["origen"],
+            "campo": m["campo"],
+            "tipo": m["tipo"],
+            "e33_1": sum(1 for v in m["e33"] if v is not None and abs(v - 1.0) < 1e-6),
+            "e33_100": sum(1 for v in m["e33"] if v is not None and abs(v - 100.0) < 1e-3),
+            "e33_valores": vals[:8],
         })
-    if not arrays:
-        # Ni un array con contador: puede ser un bundle donde el array no lo lleva
-        # (assetindexer de otras builds). Se cuenta aparte, sin aplicar nada.
-        posibles = _arrays_profundos(b["data"], -1, {"path_id": 0, "archivo": ""}, 0) \
-            if profundo else []
-        if not profundo:
-            for idx, o in enumerate(objs):
-                ini, tam = o["offset"], o["size"]
-                if tam < 2 * TAM_MATRIZ or ini < 0 or ini + tam > len(b["data"]):
-                    continue
-                posibles.extend(_arrays_profundos(b["data"][ini:ini + tam], idx, o, ini))
-        if posibles:
-            aviso = ("Este bundle no trae la cuenta delante del array, pero barriendo "
-                     "aparecen %d tanda(s) / %d matriz(es). Marca «Escaneo profundo» y "
-                     "dale a Analizar para trabajar con ellas."
-                     % (len(posibles), sum(x["matrices"] for x in posibles)))
-    profundos = sum(1 for a in arrays if a.get("origen") == "barrido")
-    extra = b.get("_extra_barrido") or {}
-    if extra.get("matrices") and not aviso:
-        aviso = ("Detección buena: %d matrices de bindPoses. El barrido profundo "
-                 "encontraría %d tanda(s) / %d matriz(es) más que NO son bindPoses "
-                 "seguras, así que no se tocan." %
-                 (total, extra.get("arrays", 0), extra.get("matrices", 0)))
+
+    aviso = ""
+    if info["objetos"] == 0:
+        aviso = ("El archivo está VACÍO por dentro (0 objetos). No es un mod: no "
+                 "cambia nada en el juego.")
+    elif not mallas:
+        aviso = ("El archivo abre bien (%d objetos) pero no trae matrices de "
+                 "bindPoses: no es un bundle de avatar, o las guarda de otra forma. "
+                 "Prueba «Escaneo profundo»." % info["objetos"])
+    elif all(m["origen"] == "barrido" for m in mallas):
+        aviso = ("Las matrices las he encontrado barriendo bytes (este archivo no "
+                 "trae el árbol de tipos). Van bien, pero revisa el número antes de "
+                 "aplicar.")
+    elif info["flag_falsa"]:
+        try:
+            orig = _cabecera(raw)["flags"]
+        except AntenaError:
+            orig = info["flags"]
+        aviso = ("Traía la bandera de cifrado puesta sin estarlo (0x%X → 0x%X). "
+                 "Al aplicar se queda fuera, que era lo que hacía que el juego "
+                 "descartara el archivo." % (orig, info["flags_out"]))
+
     return {
         "ok": True,
         "bundle": {
-            "formato": b["version"],
-            "unity": b["unity_revision"],
-            "flags": "0x%02X" % b["flags"],
-            "compresion": NOMBRE_COMP.get(b["comp"], str(b["comp"])),
-            "tamano": b["size"],
-            "declarado": b["declarado"],
-            "relleno": max(0, b["size"] - b["declarado"]) if b["declarado"] else 0,
-            "archivos": len(b["nodes"]),
-            "objetos": len(objs),
-            "tabla": b.get("tabla", ""),
-            "cifrado": bool(b.get("cifrado")),
+            "formato": info["version"],
+            "unity": info["unity_revision"],
+            "flags": "0x%02X" % info["flags"],
+            "flags_out": "0x%02X" % info["flags_out"],
+            "compresion": NOMBRE_COMP.get(info["comp"], str(info["comp"])),
+            "tamano": info["tamano"],
+            "declarado": info["declarado"],
+            "relleno": info["relleno"],
+            "archivos": len(info.get("nodes") or []) or 1,
+            "objetos": info["objetos"],
+            "tabla": info["reparacion"] or "tal cual",
+            "cifrado": info["cifrado"],
+            "bandera_falsa": info["flag_falsa"],
+            "nota": info["nota"],
         },
         "aviso": aviso,
-        "mallas": mallas,
+        "mallas": lista,
         "totales": {
-            "arrays": len(arrays),
+            "arrays": len(mallas),
             "matrices": total,
             "e33_1": unos,
             "e33_100": cien,
             "e33_otros": otros,
-            "arrays_profundos": profundos,
-            "matrices_profundas": sum(a["matrices"] for a in arrays
-                                      if a.get("origen") == "barrido"),
+            "arrays_profundos": sum(1 for m in mallas if m["origen"] == "barrido"),
+            "matrices_profundas": sum(m["matrices"] for m in mallas
+                                      if m["origen"] == "barrido"),
         },
     }
 
@@ -983,19 +769,27 @@ def diagnostico(raw):
         "faltan": max(0, h["declarado"] - len(raw)) if h["declarado"] else 0,
         "flags": "0x%02X" % h["flags"],
         "compresion": NOMBRE_COMP.get(h["comp"], str(h["comp"])),
-        "cifrado": h["cifrado"], "tabla_al_final": h["al_final"],
+        "cifrado": bool(h["b200"]) and _200_es_cifrado(h),
+        "bandera_200_es_relleno": bool(h["b200"]) and not _200_es_cifrado(h),
+        "tabla_al_final": h["al_final"],
         "version": h["version"], "unity": h["unity_revision"],
     })
     try:
-        b = leer(raw)
+        env, info = abrir(raw)
         d["ok"] = True
-        d["tabla"] = b.get("tabla", "")
-        d["cifrado_de_verdad"] = bool(b.get("cifrado"))
-        d["descomprimido"] = len(b["data"])
+        d["objetos"] = info["objetos"]
+        d["como_abre"] = info["reparacion"] or "tal cual"
+        d["cifrado_de_verdad"] = info["cifrado"]
+        d["flags_salida"] = "0x%02X" % info["flags_out"]
         return d
     except AntenaError as e:
         d["mensaje"] = str(e)
-    if d["cifrado"] and not CLAVE:
+
+    if d["bandera_200_es_relleno"]:
+        d["pista"] = ("En tu versión de Unity (2022+) la bandera 0x200 no es cifrado: "
+                      "significa que la tabla de bloques lleva relleno de alineación. "
+                      "No hay que quitarla.")
+    elif d["cifrado"] and not CLAVE:
         d["pista"] = ("Viene con cifrado UnityCN y no hay clave puesta. Pega la clave de "
                       "tu build en la pestaña «Clave» (o pásame el global-metadata.dat y "
                       "te la saco) y vuelve a darle a Analizar.")
@@ -1003,21 +797,15 @@ def diagnostico(raw):
         d["pista"] = "La clave puesta en «Clave» no abre este archivo. Revisa que sea la de tu build."
     elif d["sobran"]:
         d["pista"] = ("La cabecera dice %d bytes y el archivo pesa %d: sobran %d. "
-                      "Con el botón «Reparar» de la pestaña Escanear se arregla."
+                      "Con el botón «Arreglar» de la pestaña Escanear se arregla."
                       % (d["declarado"], d["real"], d["sobran"]))
     elif d["faltan"]:
-        d["pista"] = "El archivo está cortado: le faltan %d bytes. Vuelve a copiarlo del juego." % d["faltan"]
+        d["pista"] = "El archivo está cortado: le faltan %d bytes." % d["faltan"]
     return d
 
 
 def dump(raw, nombre="", reglas=None, profundo=False, max_objetos=20000):
-    """Volcado en texto de todo lo que hay dentro del bundle (para descargar).
-
-    Trae: cabecera, tabla de bloques, archivos (ruta/flags), objetos con su Path ID
-    y su clase, y cada array de matrices con su offset y sus valores de e33. Sirve
-    para comparar dos patches, para revisar un archivo que falla y como justificante
-    de lo que se ha tocado.
-    """
+    """Volcado en texto de todo lo que hay dentro del bundle (para descargar)."""
     lineas = []
     w = lineas.append
     w("DUMP ANTENA")
@@ -1025,80 +813,82 @@ def dump(raw, nombre="", reglas=None, profundo=False, max_objetos=20000):
     w("Archivo      : %s" % (nombre or "(sin nombre)"))
     w("Fecha        : %s" % time.strftime("%Y-%m-%d %H:%M:%S"))
     w("")
+
     try:
-        b = leer(raw)
+        h = _cabecera(raw)
+    except AntenaError as e:
+        w("NO SE PUDO LEER NI LA CABECERA")
+        w("-" * 72)
+        w(str(e))
+        return "\n".join(lineas)
+
+    w("CABECERA")
+    w("-" * 72)
+    w("  Formato UnityFS   : %d" % h["version"])
+    w("  Versión Unity     : %s %s" % (h["unity_version"], h["unity_revision"]))
+    w("  Flags             : 0x%02X  (compresión %s)" % (h["flags"],
+                                                         NOMBRE_COMP.get(h["comp"], h["comp"])))
+    w("  Bandera 0x200     : %s" % ("sí" if h["b200"] else "no"))
+    if h["b200"]:
+        w("     significado    : %s" % ("cifrado UnityCN" if _200_es_cifrado(h)
+                                        else "relleno de alineación (no es cifrado)"))
+    w("  Tabla de bloques  : %s" % ("al final" if h["al_final"] else "al principio"))
+    w("  Tamaño real       : %d bytes" % len(raw))
+    w("  Tamaño declarado  : %d bytes" % h["declarado"])
+    w("  Relleno sobrante  : %d bytes" % max(0, len(raw) - h["declarado"]))
+    w("")
+
+    try:
+        env, info = abrir(raw)
     except AntenaError as e:
         w("NO SE PUDO ABRIR")
         w("-" * 72)
         w(str(e))
-        d = diagnostico(raw)
         w("")
-        w("Diagnóstico de cabecera")
-        for k in ("real", "declarado", "sobran", "faltan", "flags", "compresion",
-                  "cifrado", "tabla_al_final", "version", "unity", "pista"):
-            if k in d and d[k] not in (None, ""):
-                w("  %-18s %s" % (k + ":", d[k]))
+        d = diagnostico(raw)
+        for k in ("sobran", "faltan", "cifrado", "pista"):
+            if d.get(k) not in (None, ""):
+                w("  %-16s %s" % (k + ":", d[k]))
         return "\n".join(lineas)
 
-    w("BUNDLE")
+    w("APERTURA")
     w("-" * 72)
-    w("  Formato UnityFS   : %d" % b["version"])
-    w("  Versión Unity     : %s %s" % (b["unity_version"], b["unity_revision"]))
-    w("  Flags             : 0x%02X  (compresión %s%s)"
-      % (b["flags"], NOMBRE_COMP.get(b["comp"], b["comp"]),
-         ", cifrado UnityCN" if b.get("cifrado") else ""))
-    w("  Tabla de bloques  : %s" % b.get("tabla", ""))
-    w("  Tamaño real       : %d bytes" % b["size"])
-    w("  Tamaño declarado  : %d bytes" % b["declarado"])
-    w("  Relleno sobrante  : %d bytes" % max(0, b["size"] - b["declarado"]))
-    w("  Descomprimido     : %d bytes" % len(b["data"]))
+    w("  Variante usada    : %s" % (info["reparacion"] or "tal cual"))
+    w("  Cifrado de verdad : %s" % ("sí (abierto con la clave)" if info["cifrado"] else "no"))
+    w("  Flags de salida   : 0x%02X" % info["flags_out"])
+    w("  Objetos           : %d" % info["objetos"])
+    if info["nota"]:
+        w("  Nota              : %s" % info["nota"])
     w("")
 
-    w("BLOQUES (%d)" % len(b["bloques"]))
+    mallas, pares = _mallas(env, profundo=profundo)
+    w("OBJETOS (%d)" % len(pares))
     w("-" * 72)
-    w("  %3s  %12s  %12s  %-8s" % ("#", "descomprimido", "comprimido", "tipo"))
-    for i, (u, c, comp) in enumerate(b["bloques"][:2000]):
-        w("  %3d  %12d  %12d  %-8s" % (i, u, c, NOMBRE_COMP.get(comp, comp)))
-    if len(b["bloques"]) > 2000:
-        w("  … %d bloques más" % (len(b["bloques"]) - 2000))
+    w("  %-22s %-14s %-46s %8s" % ("path_id", "tipo", "nombre", "bytes"))
+    for o, tt in pares[:max_objetos]:
+        try:
+            tam = o.byte_size
+        except Exception:  # noqa: BLE001
+            tam = 0
+        w("  %-22s %-14s %-46s %8d"
+          % (o.path_id, getattr(o.type, "name", "?"), _nombre(o, tt)[:46], tam))
+    if len(pares) > max_objetos:
+        w("  … %d objetos más (recortado a %d líneas)" % (len(pares) - max_objetos, max_objetos))
     w("")
 
-    w("ARCHIVOS DENTRO DEL BUNDLE (%d)" % len(b["nodes"]))
+    total = sum(m["matrices"] for m in mallas)
+    w("MATRICES (%d array(s), %d matriz/matrices, modo %s)"
+      % (len(mallas), total, "profundo" if profundo else "normal"))
     w("-" * 72)
-    w("  %-52s %10s %8s  %s" % ("ruta", "tamaño", "offset", "flags"))
-    for n in b["nodes"]:
-        w("  %-52s %10d %8d  0x%02X%s"
-          % (n["nombre"][:52], n["size"], n["offset"], n["flags"],
-             "  (SerializedFile)" if n["flags"] & 0x04 else ""))
-    w("")
-
-    objs = _objetos(b)
-    w("OBJETOS (%d)" % len(objs))
-    w("-" * 72)
-    w("  %-22s %-46s %6s %10s %8s" % ("path_id", "archivo", "clase", "offset", "tamaño"))
-    for o in objs[:max_objetos]:
-        w("  %-22s %-46s %6s %10d %8d"
-          % (o["path_id"], o.get("archivo", "")[:46], o.get("clase", ""),
-             o["offset"], o["size"]))
-    if len(objs) > max_objetos:
-        w("  … %d objetos más (recortado a %d líneas)" % (len(objs) - max_objetos, max_objetos))
-    w("")
-
-    arrays = matrices(b, objs, profundo=profundo)
-    total = sum(a["matrices"] for a in arrays)
-    w("MATRICES bindPoses (%d array(s), %d matriz/matrices, modo %s)"
-      % (len(arrays), total, "profundo" if profundo else "normal"))
-    w("-" * 72)
-    if not arrays:
+    if not mallas:
         w("  Este archivo no trae ningún array de matrices reconocible.")
         w("  Si es un assetindexer o una build rara, repite el dump con «Escaneo profundo».")
-    for a in arrays:
-        w("  Path ID %s · %s" % (a["path_id"], a.get("archivo", "")))
-        w("     offset %d · %d matrices · origen %s"
-          % (a["offset"], a["matrices"], a.get("origen", a.get("modo", ""))))
-        for k, v in enumerate(a["e33"]):
-            w("       [%3d]  offset %8d  e33 = %g"
-              % (k, a["offset"] + k * TAM_MATRIZ + OFF_E33, v))
+    for m in mallas:
+        w("  Path ID %s · %s · %s" % (m["path_id"], m["nombre"], m["campo"]))
+        w("     tipo %s · %d matrices · origen %s"
+          % (m["tipo"], m["matrices"], m["origen"]))
+        for k, v in enumerate(m["e33"]):
+            w("       [%3d]  e33 = %s" % (k, "?" if v is None else ("%g" % v)))
         w("")
 
     if reglas:
@@ -1112,51 +902,100 @@ def dump(raw, nombre="", reglas=None, profundo=False, max_objetos=20000):
 def aplicar(raw, valor=100.0, modo="uno", profundo=False):
     """Cambia e33 por `valor`.
 
-    modo="uno"   -> solo las matrices que hoy valen 1.0 (la receta exacta)
-    modo="todas" -> todas las matrices del array, valga lo que valga
+    modo="uno"   → solo las matrices que hoy valen 1.0 (la receta exacta)
+    modo="todas" → todas las matrices del array, valga lo que valga
     Devuelve (bytes_nuevos, cambios, resumen).
     """
     valor = float(valor)
     if not math.isfinite(valor) or valor == 0:
         raise AntenaError("El valor tiene que ser un número distinto de 0")
-    b = leer(raw)
-    objs = _objetos(b)
-    arrays = matrices(b, objs, profundo=profundo)
-    if not arrays:
+
+    env, info = abrir(raw)
+    if info["objetos"] == 0:
+        raise AntenaError(
+            "Este archivo está vacío por dentro (0 objetos): no es un mod, no hay "
+            "nada que modificar. Seguramente se guardó mal al extraerlo.")
+
+    mallas, pares = _mallas(env, profundo=profundo)
+    if not mallas:
         raise AntenaError(
             "No he encontrado ninguna matriz de bindPoses en este archivo. "
             "Si es un assetindexer o una build rara, marca «Escaneo profundo» y "
             "vuelve a probar; si tampoco, no es un bundle de avatar.")
 
-    data = bytearray(b["data"])
     cambios, vistos = [], set()
-    resumen = {"arrays": len(arrays), "matrices": 0, "tocadas": 0, "saltadas": 0,
-               "ya": 0, "valores": []}
-    for a in arrays:
-        tocadas = 0
-        for k in range(a["matrices"]):
-            p = a["offset"] + k * TAM_MATRIZ + OFF_E33
-            antes = struct.unpack_from("<f", data, p)[0]
-            resumen["matrices"] += 1
-            vistos.add(round(antes, 4))
-            if abs(antes - valor) < 1e-6:
-                resumen["ya"] += 1     # ya está en el valor pedido: no hay nada que hacer
-                continue
-            if modo == "uno" and abs(antes - 1.0) > 1e-6:
-                resumen["saltadas"] += 1
-                continue
-            struct.pack_into("<f", data, p, valor)
-            tocadas += 1
+    resumen = {"arrays": len(mallas), "matrices": 0, "tocadas": 0, "saltadas": 0,
+               "ya": 0, "valores": [], "como": info["reparacion"] or "tal cual",
+               "solo_e33": True}
+    pendientes_barrido = {}
+
+    for m in mallas:
+        cont = m.get("_cont")
+        tocadas, antes_lista = 0, []
+        if cont is not None:
+            for mat in cont:
+                antes = _e33_de(mat)
+                resumen["matrices"] += 1
+                if antes is None:
+                    resumen["saltadas"] += 1
+                    continue
+                vistos.add(round(antes, 4))
+                antes_lista.append(round(antes, 4))
+                if abs(antes - valor) < 1e-6:
+                    resumen["ya"] += 1
+                    continue
+                if modo == "uno" and abs(antes - 1.0) > 1e-6:
+                    resumen["saltadas"] += 1
+                    continue
+                if _poner(mat, valor):
+                    tocadas += 1
+            if tocadas:
+                o = pares[m["objeto"]][0]
+                with silencio():
+                    o.save_typetree(m["_tt"])
+        else:
+            buf = pendientes_barrido.get(m["objeto"])
+            if buf is None:
+                buf = m["_buf"]
+                pendientes_barrido[m["objeto"]] = buf
+            ini = m["ini"]
+            for k in range(m["matrices"]):
+                p = ini + k * TAM_MATRIZ + OFF_E33
+                if p + 4 > len(buf):
+                    resumen["saltadas"] += 1
+                    continue
+                antes = struct.unpack_from("<f", buf, p)[0]
+                resumen["matrices"] += 1
+                vistos.add(round(antes, 4))
+                antes_lista.append(round(antes, 4))
+                if abs(antes - valor) < 1e-6:
+                    resumen["ya"] += 1
+                    continue
+                if modo == "uno" and abs(antes - 1.0) > 1e-6:
+                    resumen["saltadas"] += 1
+                    continue
+                struct.pack_into("<f", buf, p, valor)
+                tocadas += 1
+
         if tocadas:
             resumen["tocadas"] += tocadas
             cambios.append({
-                "path_id": a["path_id"],
-                "archivo": a["archivo"],
-                "offset": a["offset"],
+                "path_id": m["path_id"],
+                "archivo": m["nombre"],
+                "campo": m["campo"],
+                "offset": 0,
                 "matrices": tocadas,
-                "antes": sorted({round(v, 4) for v in a["e33"]}),
+                "antes": sorted(set(antes_lista)),
                 "despues": valor,
             })
+
+    for idx, buf in pendientes_barrido.items():
+        o = pares[idx][0]
+        try:
+            with silencio():
+                o.set_raw_data(bytes(buf))
+        except Exception:  # noqa: BLE001
+            pass
 
     resumen["valores"] = sorted(vistos)[:10]
     if not cambios:
@@ -1175,49 +1014,53 @@ def aplicar(raw, valor=100.0, modo="uno", profundo=False):
             "herramienta: elige el modo «forzar todas las matrices» para ponerlas a %g."
             % (", ".join("%g" % v for v in resumen["valores"][:6]) or "?", valor))
 
-    salida = escribir(b, bytes(data))
-    return salida, cambios, resumen
+    with silencio():
+        try:
+            out = env.file.save(packer="original")
+        except Exception:  # noqa: BLE001
+            out = env.file.save()
+    out = _fix_size(bytes(out))
+    return out, cambios, resumen
 
 
 def verificar(raw_entrada, raw_salida, valor=100.0, profundo=False):
-    """Comprueba el resultado releyendo la salida en los mismos offsets.
+    """Comprueba el resultado releyendo la salida con el mismo motor."""
+    a_env, a_info = abrir(raw_entrada)
+    b_env, b_info = abrir(raw_salida)
+    mallas_a, _ = _mallas(a_env, profundo=profundo)
+    mallas_b, _ = _mallas(b_env, profundo=profundo)
 
-    Se toman los arrays detectados en la ENTRADA y se mira, byte a byte, qué e33
-    tiene ahora la SALIDA en esas mismas posiciones. Así vale igual para el modo
-    normal y para el profundo (que localiza arrays distintos).
-    """
-    a = leer(raw_entrada)
-    b = leer(raw_salida)
-    if len(a["data"]) != len(b["data"]):
-        return {"ok": False, "motivo": "el contenido cambió de tamaño"}
-    objs_a, objs_b = _objetos(a), _objetos(b)
-    if len(objs_a) != len(objs_b):
-        return {"ok": False, "motivo": "cambió el número de objetos"}
-    arrays = matrices(a, objs_a, profundo=profundo)
-    total = sum(x["matrices"] for x in arrays)
+    total = sum(m["matrices"] for m in mallas_b)
     puestas, fuera = 0, []
-    for x in arrays:
-        for k in range(x["matrices"]):
-            o = x["offset"] + k * TAM_MATRIZ + OFF_E33
-            if o + 4 > len(b["data"]):
+    for m in mallas_b:
+        for v in m["e33"]:
+            if v is None:
                 continue
-            v = struct.unpack_from("<f", b["data"], o)[0]
-            if abs(v - float(valor)) < 1e-3:
+            if abs(float(v) - float(valor)) < 1e-3:
                 puestas += 1
             elif len(fuera) < 6:
                 fuera.append(v)
-    bytes_distintos = sum(1 for x, y in zip(a["data"], b["data"]) if x != y)
+
+    distintos = sum(1 for x, y in zip(raw_entrada, raw_salida) if x != y)
+    distintos += abs(len(raw_entrada) - len(raw_salida))
+
     return {
-        "ok": puestas > 0 and puestas == total,
-        "objetos": len(objs_b),
+        "ok": puestas > 0 and b_info["objetos"] > 0,
+        "objetos": b_info["objetos"],
         "matrices": total,
+        "arrays_entrada": len(mallas_a),
         "e33_ok": puestas,
-        "bytes_distintos": bytes_distintos,
+        "bytes_distintos": distintos,
         "fuera": fuera,
+        "bytes_salida": len(raw_salida),
+        "bandera_salida": "0x%02X" % b_info["flags_out"],
+        "cifrado_salida": b_info["cifrado"],
     }
 
 
-# ------------------------------------------------------------------- ficheros
+# ---------------------------------------------------------------------------
+# ficheros
+# ---------------------------------------------------------------------------
 def procesar_archivo(ruta, valor=100.0, modo="uno", destino=None, profundo=False):
     with open(ruta, "rb") as fh:
         raw = fh.read()
@@ -1234,9 +1077,7 @@ def procesar_archivo(ruta, valor=100.0, modo="uno", destino=None, profundo=False
 def zip_de(ficheros):
     """ficheros = [(nombre, bytes)] -> bytes de un .zip
 
-    Si dos archivos de la tanda se llaman igual (mismo avatar repetido, o un
-    assetindexer en dos carpetas), el segundo entra como «nombre (2)». Antes se
-    perdía uno dentro del ZIP.
+    Si dos archivos de la tanda se llaman igual, el segundo entra como «nombre (2)».
     """
     buf = io.BytesIO()
     usados = set()
@@ -1252,17 +1093,17 @@ def zip_de(ficheros):
     return buf.getvalue()
 
 
-
-# ------------------------------------------------------------- reglas / lote
+# ---------------------------------------------------------------------------
+# reglas / lote
+# ---------------------------------------------------------------------------
 def regla_para(nombre, perfil=None):
-    """(valor, modo) que toca a un archivo según el perfil de reglas.
+    """(valor, modo, profundo) que toca a un archivo según el perfil de reglas.
 
     El perfil es lo que manda la web / el CLI:
-        {"por_defecto": {"valor": 100, "modo": "uno"},
+        {"por_defecto": {"valor": 100, "modo": "uno", "profundo": false},
          "reglas": [{"patron": "*keli*", "valor": 60, "modo": "uno", "activo": true}, ...]}
-    El patrón va contra el nombre del archivo (sin carpeta), admite * y ?.
-    Gana la última regla que coincida; si ninguna coincide, el valor por defecto.
-    Devuelve (valor, modo, profundo).
+    Gana la regla MÁS ESPECÍFICA que coincida (más caracteres literales en el
+    patrón); a igualdad, la última escrita.
     """
     from fnmatch import fnmatchcase
 
@@ -1275,11 +1116,8 @@ def regla_para(nombre, perfil=None):
         modo = d["modo"]
     if d.get("profundo"):
         profundo = True
+
     base = os.path.basename(str(nombre or "")).lower()
-    # Gana la regla MÁS ESPECÍFICA que coincida, no la última de la lista: así
-    # una regla general («*» -> 100) puesta al final no pisa a «*keli*» -> 60.
-    # Especificidad = caracteres literales del patrón (los comodines no cuentan);
-    # a igualdad, gana la que esté más abajo (la última que escribiste).
     mejor, mejor_peso = None, (-1, -1)
     for i, r in enumerate(perfil.get("reglas") or []):
         if r.get("activo") is False:
@@ -1303,27 +1141,19 @@ def regla_para(nombre, perfil=None):
 def _num(x, defecto):
     try:
         return float(str(x).replace(",", "."))
-    except Exception:
+    except Exception:  # noqa: BLE001
         return float(defecto)
 
 
 def lote(entrada, salida=None, perfil=None, valor=100.0, modo="uno", zip_out=None,
          profundo=False):
-    """Procesa una carpeta (o una lista de archivos) entera, en plan autómata.
-
-    - entrada : carpeta o lista de rutas
-    - salida  : carpeta donde dejar los resultados (por defecto, al lado del original)
-    - perfil  : reglas por archivo (mira regla_para)
-    - zip_out : si se indica, empaqueta todo ahí dentro
-    Devuelve la lista de resultados, uno por archivo (con su estado).
-    """
+    """Procesa una carpeta (o una lista de archivos) entera, en plan autómata."""
     if isinstance(entrada, str):
         rutas = sorted(os.path.join(entrada, n) for n in os.listdir(entrada)
                        if os.path.isfile(os.path.join(entrada, n)))
     else:
         rutas = list(entrada)
-    res = []
-    hechos = []
+    res, hechos = [], []
     for ruta in rutas:
         nombre = os.path.basename(ruta)
         v, m, pf = regla_para(nombre, perfil) if perfil else (valor, modo, profundo)

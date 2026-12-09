@@ -34,6 +34,7 @@ from flask import Flask, Response, jsonify, redirect, request, send_file
 
 import bundlecore as bc
 import antena as an
+import chequeo as ch
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_MB", "300")) * 1024 ** 2
@@ -135,6 +136,32 @@ def logout():
 @app.errorhandler(413)
 def too_big(_):
     return jsonify(error="El archivo es demasiado grande. Sube MAX_MB."), 413
+
+
+@app.errorhandler(500)
+def error_500(e):
+    """Si algo revienta, que el navegador reciba JSON y no una página HTML.
+
+    Antes, cualquier fallo del servidor devolvía HTML y el navegador se quedaba
+    con 'Unexpected token <': parecía que la web estaba rota sin decir por qué.
+    """
+    orig = getattr(e, "original_exception", None) or e
+    txt = f"{type(orig).__name__}: {orig}"[:300]
+    if request.path.startswith("/api/"):
+        return jsonify(error="Se cortó el proceso en el servidor: " + txt +
+                             ". Prueba otra vez; si vuelve a pasar, con un archivo más "
+                             "pequeño o separando la comparación."), 500
+    return Response("Error: " + txt, 500, mimetype="text/plain")
+
+
+@app.errorhandler(Exception)
+def error_suelto(e):
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException):
+        if request.path.startswith("/api/"):
+            return jsonify(error=e.description or e.name), e.code
+        return e
+    return error_500(e)
 
 
 def cleanup(max_age=7200):
@@ -446,7 +473,9 @@ def api_compare():
                "cambios": cambios, "objetos_cambiados": res["objetos_cambiados"],
                "borrados": res["borrados"], "agregados": res["agregados"],
                "indice": res["indice"], "solo_original": res["solo_original"],
-               "solo_mod": res["solo_mod"]}
+               "solo_mod": res["solo_mod"], "truncado": res.get("truncado", False),
+               "total_borrados": res.get("total_borrados", len(res["borrados"])),
+               "total_agregados": res.get("total_agregados", len(res["agregados"]))}
     informe = build_report(payload, na, nb)
     payload["informe"] = informe
     reglas = [{"pid": c["pid"], "name": c["name"], "type": c["type"],
@@ -462,6 +491,77 @@ def api_compare():
                             "json": f"/api/file/{job}/cambios.json",
                             "reglas": f"/api/file/{job}/reglas.json"}
     return jsonify(payload)
+
+
+@app.post("/api/check")
+def api_check():
+    """Ficha del archivo: qué build es, qué mod lleva y si se puede trasladar."""
+    f = request.files.get("file")
+    if not f:
+        return jsonify(error="Falta el archivo a revisar"), 400
+    job, d = new_job("chk")
+    pa = os.path.join(d, "a.bin")
+    f.save(pa)
+    na = safe_name(f.filename)
+    open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(na)
+
+    pb = nb = ""
+    ref = request.files.get("ref") or request.files.get("target")
+    if ref and ref.filename:
+        pb = os.path.join(d, "b.bin")
+        ref.save(pb)
+        nb = safe_name(ref.filename)
+        open(os.path.join(d, "nb.txt"), "w", encoding="utf-8").write(nb)
+    try:
+        res = ch.chequear(pa, na, pb, nb, KEY)
+    except Exception as e:  # noqa: BLE001
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error="No pude abrir el archivo: " + str(e)[:300]), 400
+    res["id"] = job
+    res["nombre"] = na
+    res["referencia_nombre"] = nb
+    res["builds_conocidos"] = [{"nombre": b[0], "etiqueta": b[1]} for b in ch.BUILDS]
+    return jsonify(res)
+
+
+@app.post("/api/check/apply")
+def api_check_apply():
+    """Aplica a una pared gloo las reglas de siempre (colliders + parche IceWall)."""
+    job = request.form.get("id", "")
+    accion = request.form.get("accion", "pared")
+    try:
+        d = job_dir(job)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    pa = os.path.join(d, "a.bin")
+    if not os.path.exists(pa):
+        return jsonify(error="Vuelve a subir el archivo: la sesión ya no está."), 400
+    if accion not in ("pared", "pared_colliders"):
+        return jsonify(error="Acción desconocida"), 400
+    try:
+        ob = bc.open_bundle(pa, KEY, read_name(d))
+        r = ch.reglas_pared(ob.env, colliders=True, icewall=(accion == "pared"))
+        out = bc.save_bundle(ob.env)
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude escribir el archivo: " + str(e)[:300]), 400
+
+    # verificación: se vuelve a abrir lo que se va a entregar
+    ver = {"objetos": 0, "colisionadores": 0, "encendidos": 0, "parche": 0}
+    try:
+        vt = os.path.join(d, "ver.bin")
+        open(vt, "wb").write(out)
+        ov = bc.open_bundle(vt, KEY, read_name(d))
+        pv = ch.analizar_pared(ov.env)
+        ver = {"objetos": len({str(o.path_id) for o, tt in bc.iter_objects(ov.env)}),
+               "colisionadores": pv["colisionadores"], "encendidos": pv["encendidos"],
+               "parche": len(pv["parche"])}
+        os.remove(vt)
+    except Exception as e:  # noqa: BLE001
+        ver["error"] = str(e)[:200]
+
+    open(os.path.join(d, "out.bin"), "wb").write(out)
+    return jsonify(ok=True, log=r["log"], verificacion=ver,
+                   descarga=f"/api/out/{job}", bytes=len(out))
 
 
 @app.get("/api/file/<job>/<what>")
@@ -901,11 +1001,43 @@ def api_antena_apply():
     if perfil is None:
         return jsonify(error="Las reglas por archivo no son JSON válido"), 400
 
+    metodo = (request.form.get("metodo") or "seguro").strip().lower()
+    if metodo not in ("seguro", "barrido"):
+        metodo = "seguro"
     log, detalle, salidas = [], [], []
+    if valor > 100:
+        log.append("Aviso: e33 = %g es un valor alto. Lo normal es 20–100; las antenas "
+                   "antiguas traían 3000 y por eso se notan tanto en el juego." % valor)
     for f in fs:
         nombre = safe_name(f.filename)
         v, m, pf = an.regla_para(nombre, perfil) if perfil else (valor, modo, profundo)
         raw = f.read()
+        if metodo == "seguro":
+            tmp = os.path.join(UP, "tmp-" + uuid.uuid4().hex[:10] + ".bundle")
+            open(tmp, "wb").write(raw)
+            log2 = []
+            try:
+                data, log2, resumen = ch.aplicar_antena_segura(tmp, v, KEY)
+            except Exception as e:  # noqa: BLE001
+                log.extend(log2)
+                log.append("%s: modo seguro no pudo · %s" % (nombre, str(e)[:200]))
+                detalle.append({"nombre": nombre, "ok": False, "motivo": str(e)[:200]})
+                continue
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            ver = an.verificar(raw, data, v, pf)
+            salidas.append((nombre, data))
+            log.extend(log2)
+            log.append("%s: %d matriz/matrices a e33 = %g · verificado %d/%d · %d bytes"
+                       % (nombre, resumen["matrices"], v, ver["e33_ok"],
+                          ver["matrices"], len(data)))
+            detalle.append({"nombre": nombre, "ok": True, "valor": v, "modo": "seguro",
+                            "profundo": False, "cambios": [], "resumen": resumen,
+                            "verificacion": ver})
+            continue
         try:
             data, cambios, resumen = an.aplicar(raw, v, m, pf)
         except an.AntenaError as e:
@@ -1225,6 +1357,28 @@ td.val input{width:120px;padding:3px;font-size:12px}
     <button class="act" id="rep-go">Aplicar los cambios y descargar</button>
     <div id="rep-out"></div>
   </div>
+
+  <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:12px">
+    <h2>2b · Chequear (¿qué es y qué le hicieron?)</h2>
+    <p class="hint">Sube un archivo y te digo <b>de qué build es</b> y <b>qué mod lleva dentro</b>
+    (antena, aimbot, antena de mano, pared gloo…). Si además pones el original limpio de tu build,
+    te digo si el traslado se puede hacer tal cual o hay que ir por nombre. No modifica nada hasta
+    que pulses un botón.</p>
+    <label>Archivo a revisar</label><input type="file" id="chk-file">
+    <label>Original / referencia (opcional, el limpio de tu build)</label><input type="file" id="chk-ref">
+    <button class="act" id="chk-go">Chequear</button>
+    <div id="chk-out"></div>
+    <details style="margin-top:10px"><summary>Nombres de los assetindexer de Free Fire</summary>
+      <table><tr><th>Build</th><th>Nombre del archivo</th></tr>
+      <tr><td>FF Max · Android</td><td><code>assetindexer.U0jVgfPVdG5YZ2HvIuO5tFkQcCM~3D</code></td></tr>
+      <tr><td>FF Normal (Play Store) · Android</td><td><code>assetindexer.JmRaFcMzOTGGfaDFykNaobjaaSw~3D</code></td></tr>
+      <tr><td>FF Max · iOS</td><td><code>assetindexer.YJ~2FW7EkU5pRkVg51NrKyx4LXid8~3D</code></td></tr>
+      <tr><td>FF Normal · iOS</td><td><code>assetindexer.U6Zffc4YIR3DslNj3cXvYGAqz58~3D</code></td></tr>
+      <tr><td>Paredes gloo</td><td><code>optionalab_weapon_…</code></td></tr>
+      <tr><td>Aspectos de personaje (antena)</td><td><code>optionalab_avatar_…</code></td></tr>
+      </table>
+    </details>
+  </div>
 </section>
 
 <!-- CONVERTIR -->
@@ -1285,9 +1439,23 @@ td.val input{width:120px;padding:3px;font-size:12px}
     </div>
   </div>
 
+  <label>Método</label>
+  <select id="an-metodo">
+    <option value="seguro" selected>Seguro: solo las matrices reales del avatar (recomendado)</option>
+    <option value="barrido">Barrido: como antes, busca matrices por todo el archivo</option>
+  </select>
+  <p class="hint">El modo seguro abre el avatar y cambia solo los <code>bindPoses</code> de las
+  mallas (46 del cuerpo masculino + 40 del femenino en un assetindexer): nada más.
+  El barrido toca también otras matrices y suele cambiar el archivo mucho más.</p>
+
   <label style="text-transform:none;font-weight:400;margin-top:10px">
     <input type="checkbox" id="an-prof"> Escaneo profundo (assetindexer y arrays sin contador)
   </label>
+  <p class="hint">Valor recomendado: <b>20</b> (disimulado) a <b>100</b>. Las antenas antiguas
+  traían <b>e33 = 3000</b>: se nota muchísimo y es lo que más canta. Aquí solo se tocan las
+  matrices de <code>bindPoses</code>, nada de colisionadores ni animaciones: es la versión
+  mínima de la antena. Si quieres saber qué trae un avatar antiguo antes de aplicarlo, pásalo por
+  <b>Comparar → Chequear</b> y te dice el valor que lleva dentro.</p>
   <p class="hint">Déjalo apagado salvo que el archivo salga «sin matrices». El modo profundo barre el
   contenido a lo bruto: saca más tandas, pero puede colar matrices que no son <code>bindPoses</code>.
   Es el plan B para los <code>assetindexer</code> que no traen la cuenta delante del array.</p>
@@ -1396,6 +1564,17 @@ function irTab(name){
   window.scrollTo({top:0,behavior:'smooth'});
 }
 function fmt(k,v,cls){ return `<div><b>${k}</b></div><div class="${cls||''}">${v}</div>`; }
+// Lee la respuesta aunque el servidor devuelva HTML (antes salía 'Unexpected token <')
+async function leerJson(r){
+  const t = await r.text();
+  try{ return JSON.parse(t); }
+  catch(e){
+    return {error: r.ok
+      ? 'La respuesta del servidor no era válida. Prueba otra vez.'
+      : `El servidor se cortó (HTTP ${r.status}). Suele pasar con archivos muy grandes: ` +
+        'vuelve a intentarlo o usa un archivo más pequeño.'};
+  }
+}
 function busy(btn,on,txt){ btn.disabled=on; if(on){btn.dataset.o=btn.textContent;btn.textContent=txt||'Trabajando…';} else btn.textContent=btn.dataset.o; }
 function saveBlob(resp, fallback){
   const cd = resp.headers.get('Content-Disposition')||'';
@@ -1431,6 +1610,8 @@ $('#scan-go').onclick = async ()=>{
     if(j.reparado) h += `<pre class="ok">Reparado: ${j.reparacion}
 El archivo que abres aquí ya está limpio. Para usarlo fuera (ExaGear, el juego), descarga la versión arreglada.</pre>
     <button class="gh" onclick="fixNow('${j.id}')">Descargar el archivo arreglado</button>`;
+    else if((dg.avisos||[]).length) h += `<pre class="ok">${dg.avisos.join(' ')}</pre>
+    <button class="gh" onclick="fixNow('${j.id}')">Arreglar y descargar</button>`;
     if(i.note) h += `<pre>${i.note}</pre>`;
     if(dg && dg.ok===false) h += `<pre class="bad">${dg.mensaje||''}</pre>`;
     h += '<details><summary>Ver objetos ('+j.objects.length+')</summary><table><tr><th>Path ID</th><th>Tipo</th><th>Nombre</th></tr>';
@@ -1465,7 +1646,7 @@ $('#cmp-go').onclick = async ()=>{
   const fd=new FormData(); fd.append('a',a); fd.append('b',b);
   try{
     const r=await fetch('/api/compare',{method:'POST',body:hdrsForm(fd),headers:headers()});
-    const j=await r.json();
+    const j=await leerJson(r);
     if(j.error){ $('#cmp-out').innerHTML=`<pre class="bad">${esc(j.error)}</pre>`; $('#cmp-rep').style.display='none'; return; }
     lastCmp=j;
     edSetReglas(j);
@@ -1475,6 +1656,9 @@ $('#cmp-go').onclick = async ()=>{
       ${fmt('Objetos borrados en el mod', j.borrados.length + (j.borrados.length? ' <span class="bad">(el mod los quita)</span>':''))}
       ${fmt('Objetos nuevos en el mod', j.agregados.length)}
       ${fmt('Cambios en el índice', (j.indice||[]).length)}</div>`;
+    if(j.truncado) h += `<div class="box">⚠️ Hay muchísimos cambios (archivos grandes): la tabla
+      muestra los primeros y el informe ocupa menos. Los cambios que se aplican siguen siendo los
+      que ves.</div>`;
     h += `<div class="box">✅ ${(j.reglas||[]).length} regla(s) generadas y ya cargadas en
       <b>Editar valores</b>: ahí puedes retocar los valores y aplicarlas a cualquier archivo sin
       escribirlas a mano. <button class="gh" style="margin:6px 0 0" onclick="irTab('edit')">Ir a Editar valores →</button></div>`;
@@ -1530,6 +1714,114 @@ $('#rep-go').onclick = async ()=>{
   }catch(e){ $('#rep-out').innerHTML='<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
 };
+
+// ---------- chequear
+let ultimoChk=null;
+$('#chk-go').onclick = async ()=>{
+  const f=$('#chk-file').files[0]; if(!f) return alert('Elige el archivo a revisar');
+  const ref=$('#chk-ref').files[0];
+  const btn=$('#chk-go'); busy(btn,true,'Revisando…');
+  const fd=new FormData(); fd.append('file',f); if(ref) fd.append('ref',ref);
+  try{
+    const r=await fetch('/api/check',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j=await leerJson(r);
+    if(j.error){ $('#chk-out').innerHTML=`<pre class="bad">${esc(j.error)}</pre>`; return; }
+    ultimoChk=j; pintarChequeo(j);
+  }catch(e){ $('#chk-out').innerHTML='<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+function pintarChequeo(j){
+  const cls = j.riesgo.nivel>=3?'bad':(j.riesgo.nivel===1?'ok':'');
+  let h = '<div class="box" style="margin-top:12px">';
+  h += `<div style="font-size:17px;font-weight:700;margin-bottom:6px">${esc(j.tipo)}</div>`;
+  h += '<div class="kv">';
+  h += fmt('Build', `<b>${esc(j.build.etiqueta)}</b> <span class="tags">confianza ${j.build.confianza}</span>`);
+  h += fmt('Archivo', esc(j.nombre));
+  h += fmt('Objetos', j.objetos);
+  h += fmt('Riesgo', `<span class="${cls}">${esc(j.riesgo.etiqueta)}</span>`);
+  h += '</div>';
+  h += '<ul style="margin:6px 0 0 18px;font-size:13px">' +
+       j.riesgo.motivos.map(m=>`<li>${esc(m)}</li>`).join('') + '</ul>';
+  if(j.build.pistas && j.build.pistas.length)
+    h += `<p class="hint">${j.build.pistas.map(esc).join(' · ')}</p>`;
+  h += '</div>';
+
+  // detalle del mod
+  const a=j.avatar||{};
+  if(a.mallas){
+    h += '<details open style="margin-top:10px"><summary>Qué se tocó en el avatar</summary>';
+    h += `<div class="kv">${fmt('Mallas', a.mallas)}${fmt('Huesos', a.huesos)}${fmt('Matrices', a.matrices)}</div>`;
+    if(a.antena) h += `<p class="hint">Antena: e33 = <b>${a.antena.valor}</b> en ${a.antena.matrices} de ${a.antena.total} matrices.</p>`;
+    if(a.aimbot && a.aimbot.length){
+      h += '<table><tr><th>Malla</th><th>Hueso</th><th>Índice</th><th>Escala</th></tr>';
+      a.aimbot.forEach(x=> h+=`<tr><td>${esc(x.malla)}</td><td>${esc(x.hueso)}</td><td>${x.indice}</td><td>x${x.escala}</td></tr>`);
+      h += '</table>';
+    }
+    if(a.antena_mano && a.antena_mano.length){
+      h += '<table><tr><th>Malla</th><th>Hueso</th><th>Índice</th><th>Escala</th></tr>';
+      a.antena_mano.forEach(x=> h+=`<tr><td>${esc(x.malla)}</td><td>${esc(x.hueso)}</td><td>${x.indice}</td><td>x${x.escala}</td></tr>`);
+      h += '</table>';
+    }
+    if(!a.antena && !(a.aimbot||[]).length && !(a.antena_mano||[]).length)
+      h += '<p class="hint">El avatar está limpio: ninguna matriz ni hueso tocado.</p>';
+    h += '</details>';
+  }
+
+  // pared
+  if(j.pared){
+    const p=j.pared;
+    h += '<details open style="margin-top:10px"><summary>Pared gloo</summary>';
+    h += `<div class="kv">${fmt('Colisionadores', p.colisionadores)}` +
+         `${fmt('Encendidos', p.encendidos + (p.encendidos? ' (la pared choca)' : ' (sin colisión)'))}` +
+         `${fmt('Objetos IceWall', p.icewall_objetos)}${fmt('Parche IceWall', p.parche.length? 'sí, dentro' : 'no está')}</div>`;
+    if(p.parche.length){
+      h += '<table><tr><th>Path ID</th><th>Nombre</th><th>Tipo</th></tr>';
+      p.parche.forEach(x=> h+=`<tr><td>${x.pid}</td><td>${esc(x.nombre)}</td><td>${x.tipo}</td></tr>`);
+      h += '</table>';
+    }
+    h += `<p class="hint">Reglas de siempre: <b>todos los colisionadores en false</b> y
+      <b>quitar el parche IceWall</b>. Al quitarlo, los componentes que usaban ese script se
+      quedan sin él: eso es justo lo que hace que la pared deje de responder. El archivo sale
+      con su mismo nombre.</p>`;
+    h += `<button class="gh" onclick="chkAplicar('pared')">Aplicar las dos reglas y descargar</button>`;
+    h += `<button class="gh" onclick="chkAplicar('pared_colliders')">Solo colisionadores en false</button>`;
+    h += '</details>';
+  }
+
+  // referencia / traslado
+  if(j.referencia){
+    const c=j.referencia.compat;
+    h += '<details open style="margin-top:10px"><summary>Traslado a otro build</summary>';
+    h += `<div class="kv">${fmt('Tu build', esc(j.build.etiqueta))}` +
+         `${fmt('Build destino', esc(j.referencia.build.etiqueta))}` +
+         `${fmt('Path ID en común', c.pid+'%')}${fmt('Nombres en común', c.nombre+'%')}` +
+         `${fmt('Cómo pasarlo', c.modo==='pid'? 'directo, por Path ID' : 'por nombre')}</div>`;
+    h += `<p class="hint">${esc(c.veredicto)}</p>`;
+    h += `<button class="gh" onclick="irTab('cvt')">Ir a Convertir →</button>`;
+    h += '</details>';
+  }
+
+  if((j.avisos||[]).length) h += `<pre class="ok">${esc(j.avisos.join('\n'))}</pre>`;
+  $('#chk-out').innerHTML = h;
+}
+
+async function chkAplicar(accion){
+  if(!ultimoChk) return;
+  const fd=new FormData(); fd.append('id', ultimoChk.id); fd.append('accion', accion);
+  const r=await fetch('/api/check/apply',{method:'POST',body:hdrsForm(fd),headers:headers()});
+  const j=await leerJson(r);
+  if(j.error){ $('#chk-out').innerHTML += `<pre class="bad">${esc(j.error)}</pre>`; return; }
+  const o = await saveBlob(await fetch(j.descarga+'?x='+Date.now(),{headers:headers()}), ultimoChk.nombre);
+  const v=j.verificacion||{};
+  let h = `<pre class="ok">Listo: ${esc(o.name)} (${o.size} bytes)
+`+esc(j.log.join('\n'))+`
+
+Comprobado al reabrir: ${v.objetos} objetos · ${v.colisionadores} colisionadores · ` +
+`${v.encendidos} encendidos · parche IceWall: ${v.parche? 'sigue' : 'quitado'}.</pre>`;
+  if(accion==='pared' && v.parche) h += `<pre class="bad">Ojo: el parche sigue dentro. Prueba otra vez.</pre>`;
+  $('#chk-out').innerHTML += h;
+}
 
 // ---------- convertir
 $('#cvt-go').onclick = async ()=>{
@@ -2057,6 +2349,7 @@ $('#an-go').onclick = async ()=>{
   fl.forEach(f=>fd.append('file', f));
   fd.append('valor', v);
   fd.append('modo', $('#an-modo').value);
+  fd.append('metodo', $('#an-metodo') ? $('#an-metodo').value : 'seguro');
   if(anProfundo()) fd.append('profundo','1');
   fd.append('perfil', JSON.stringify(anPerfil()));
   try{
