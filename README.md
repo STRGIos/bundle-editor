@@ -18,6 +18,7 @@ y te devuelve el bundle listo para poner en el juego.
 | "Quiero el mod en otro build, pero sin arrastrar nada más" | **Aplicar a otro bundle**: copia solo los campos que cambian del mod al original de destino (por Path ID o por nombre). El resto del destino (texturas, materiales, recetas) se queda como estaba. |
 | "No quiero escribir las reglas a mano cada vez" | **Editar valores** arranca ya con las reglas de la última comparación: tabla editable (cambias un número, desmarcas lo que no quieras, filtras por `head`/`scale`…) y un botón para aplicarlas a uno o **varios** archivos. Se guardan en el navegador, así que siguen ahí al volver. |
 | "El mod es de iOS y lo quiero en Android" | **Convertir**: usa el original de tu build como molde (nombre, versión de Unity, índice, tamaño) y devuelve el bundle adaptado. |
+| "El mod es de Android y lo quiero en iPhone" | **Android → iOS**: la misma idea al revés, con lo propio de iOS (bandera de cifrado, contenedor desplazado) y comprobando que la antena y los huesos sobreviven al viaje. |
 | "Quiero tocar la hitbox" | **Huesos**: lista los huesos (`meshData.umaBones`) con posición/rotación/escala editables y descarga el bundle ya parcheado. |
 | "Este bundle no abre" | **Clave**: si el cifrado es real, se le puede poner la clave de 16 caracteres o buscarla dentro del `global-metadata.dat` del juego. |
 | "Quiero el efecto antena en el avatar" | **Avatares antena**: pone `e33 = 100` en las matrices de `meshData.bindPoses` (Matrix4x4f). Analiza antes, aplica a uno o a **muchos** archivos a la vez, y deja reglas por nombre de archivo (`*keli*` → 60) guardadas en el navegador. Explicación técnica completa en `EXPLICACION-ANTENA.txt`. |
@@ -100,6 +101,8 @@ Con `render.yaml` incluido puedes desplegar directamente como Blueprint.
    - **Editar valores** (la más rápida): revisas la tabla, retocas los valores que quieras,
      desmarcas lo que no, subes tu archivo limpio (o varios) y pulsas aplicar.
    - **Convertir**: reempaqueta el mod entero usando el original de tu build como molde.
+   - **Android → iOS**: lo mismo pero hacia iPhone, con el original de iOS como molde y
+     comprobando que la antena y los huesos llegan intactos.
    - **Aplicar a otro bundle** (dentro de Comparar): copia solo los cambios al original de destino.
 4. **Verificar**: vuelve a Escanear el archivo descargado. Tiene que abrir y tener objetos.
 5. Reemplaza en la carpeta del juego (guardando copia del original).
@@ -129,11 +132,74 @@ Sube un archivo y te dice, sin tocar nada:
 
 ### Paredes gloo (`optionalab_weapon_…`)
 
-- Detecta si está tocada o no: colisionadores encendidos/apagados y si lleva el parche
-  `LevelIceWallExport` dentro.
+- Detecta si está tocada o no: colisionadores encendidos/apagados y si lleva el parche dentro.
+- El parche que se quita es el **MonoScript «IceWall», Path ID `5532336164867722471`**
+  (File ID 0) — el mismo que quitas tú en AssetStudio para que la pared deje de chocar.
+  Se busca primero por Path ID y, si el build cambia, por nombre.
 - Botón para aplicar las reglas de siempre de una vez: **todos los colisionadores en false** y
-  **quitar el parche IceWall**. El archivo sale con su mismo nombre y se vuelve a abrir para
+  **fuera el parche IceWall**. El archivo sale con su mismo nombre y se vuelve a abrir para
   comprobar que quedó bien.
+- Al quitar ese script, los 31 `MonoBehaviour` que lo usaban se quedan sin él: **eso es
+  justamente lo que hace la pared traspasable**. No se borra nada más.
+- Los otros dos scripts que aparecen dentro (`LevelIceWallExport`, `LevelIceWall`) **no** hacen
+  falta para atravesarla: hay una casilla aparte si además los quieres fuera.
+
+Ejemplo real medido sobre tu `optionalab_weapon_096` (2523 objetos): 54 colisionadores a
+`false`, 1 objeto borrado (`IceWall`, `5532336164867722471`) → 2522 objetos, 0 colisionadores
+encendidos, y el archivo descargado **vuelve a abrir tal cual** (sin reparar nada).
+
+### «Android → iOS» (el traslado al revés)
+
+Pestaña nueva, pensada para el camino de vuelta. Es el mismo trabajo que «Convertir», pero con las
+cosas que solo pasan al ir hacia iPhone, y con comprobaciones de más:
+
+- **Molde = el original de iOS de tu build**: de ahí salen el nombre (`assetindexer.…~3D`), la
+  versión de Unity y el índice (`Items`). El contenido (antena, huesos, recetas) se copia del mod
+  de Android sin tocar nada más.
+- **Bandera de cifrado (0x200)**: muchos originales de iOS la traen puesta sin que el contenido esté
+  cifrado. La salida sale **sin** esa bandera, porque con ella el juego intenta descifrar un archivo
+  en claro, falla y lo descarta sin avisar. Si el original estuviera cifrado **de verdad**, la
+  pestaña no entrega nada y lo dice (aquí no se puede volver a cifrar la salida).
+- **Contenedor desplazado**: si el original de iOS venía con los datos 1 byte corridos (y por eso
+  «abría vacío»), no se copia su cabecera tal cual —se arrastraría el fallo—; se usa su contenido y
+  la cabecera buena.
+- **Comprobación de la firma del mod**: antes de escribir se guarda la huella del mod (valor de
+  `e33`, cuántas matrices lo llevan y qué huesos van escalados/renombrados) y se vuelve a medir en el
+  resultado. Si algo no cuadra, sale en rojo en el informe **en vez de darte un archivo roto**.
+- **Se abre tal cual, sin reparar**: el resultado se reabre como lo haría el juego. Si la primera
+  salida necesitara reparación, se rehace y, si aun así no abre, no se entrega.
+- **Casilla de la bandera (mejor sin marcar)**: si tu build de iPhone se empeña en no cargar el
+  archivo, hay una casilla para devolverle la bandera `0x200` que traía el original. Si al marcarla
+  el archivo deja de abrirse tal cual, la web te lo dice: eso significa que el juego tampoco lo va a
+  leer y conviene dejarla sin marcar.
+- **Avisos de dirección**: si pones los archivos al revés (mod de iOS + original de Android) no los
+  cambia de sitio por su cuenta (eso daría la vuelta al resultado): te dice qué dirección está
+  usando y qué archivo vas a obtener.
+
+Comprobado con tus archivos: el mod «Body + antena» de Android pasado al original de iOS aplica
+**16 campos** (los `e30…e33` de `bindPoses[4]` a `10` y los huesos a `bone_Head` con escala 1.556
+/ 1.5), **0 objetos perdidos**, tamaño igual al original de iOS, cabecera cuadrada, **abre tal cual**
+y con la firma del mod intacta. El camino contrario (iOS → Android) da el mismo resultado por la
+misma pestaña.
+
+### Traslado comprobado: «Body + antena» (FF Normal iOS) → Android
+
+Prueba hecha de punta a punta con un avatar real (`assetindexer.U6Zffc4…`, FF Normal iOS) y
+sus dos originales Android. El mod solo toca **2 objetos** y **34 campos**:
+
+- `meshData.bindPoses[4]`: `e30`, `e31`, `e32`, `e33` pasan de `0/0/0/1` a **`10`** (antena).
+- `meshData.umaBones[8]` (masculino) y `[6]` (femenino): el hueco `bone_Left_Weapon` pasa a
+  llamarse **`bone_Head`** y se escala a **1.556** (hombre) y **1.5** (mujer) — el «body».
+- `slotGroup` del objeto.
+
+Resultado con «Aplicar a otro bundle» (modo pid): **FF Normal Android 46096 bytes** y
+**FF Max Android 46640 bytes**, exactamente el tamaño del original de destino, **0 objetos
+perdidos**, y los dos archivos **abren tal cual, sin reparar** (cabecera = tamaño real).
+Con la pestaña **Convertir** (índice igualado al destino) sale el mismo contenido: también
+34 campos, 0 borrados, mismo tamaño.
+
+Los dos caminos coinciden, así que da igual cuál uses: si el archivo trae los datos
+desplazados, los dos lo dejan limpio antes de escribir.
 
 ### Antena en modo seguro
 
@@ -148,6 +214,13 @@ Si pones un valor por encima de 100, el registro te avisa.
 
 ### Arreglos
 
+- **El fallo gordo del guardado** (por esto el juego no abría algunos archivos): al guardar con
+  el empaquetado «original», UnityPy reutiliza los bloques del archivo de entrada. Si ese archivo
+  venía con los datos desplazados (como tu pared gloo), el resultado **se guardaba ilegible**:
+  mi herramienta lo abría porque lo reparaba al leer, pero el juego no repara nada y lo
+  rechazaba. Ahora, después de guardar, **se vuelve a abrir el resultado tal cual, sin reparar**;
+  si no abre, se reempaqueta limpio (LZ4) y se comprueba otra vez. Si ninguna variante abre, no
+  se entrega.
 - **Se acabó el `SyntaxError: Unexpected token '<'`**: cualquier fallo del servidor ahora
   devuelve un mensaje en condiciones en vez de una página HTML que el navegador no sabía leer.
 - **Comparar aguanta archivos grandes**: la lista de cambios se corta a 8000 campos y avisa
@@ -195,7 +268,7 @@ Si pones un valor por encima de 100, el registro te avisa.
 ## Estructura
 
 ```
-app.py                 web (Flask) + interfaz
+app.py                 web (Flask) + interfaz (incluye «Android → iOS»)
 bundlecore.py          abrir / leer / comparar / editar / reempaquetar
 chequeo.py             identificar build, tipo de mod, riesgo, compatibilidad y
                        reglas de pared gloo (colliders + parche IceWall)

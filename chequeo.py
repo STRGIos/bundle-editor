@@ -30,7 +30,16 @@ BUILDS = [
 TIPOS_COLISION = ("BoxCollider", "MeshCollider", "SphereCollider", "CapsuleCollider",
                   "TerrainCollider", "WheelCollider")
 
-NOMBRES_PARCHE_ICEWALL = ("LevelIceWallExport",)
+# ------------------------------------------------- parche IceWall (paredes gloo)
+# El que hay que quitar para que la pared se vuelva traspasable, confirmado con
+# AssetStudio: MonoScript «IceWall», Path ID 5532336164867722471, File ID 0.
+PIDS_PARCHE_ICEWALL = ("5532336164867722471",)
+NOMBRES_PARCHE_ICEWALL = ("IceWall",)
+
+# Otros MonoScript de la misma familia que viven dentro del bundle. No hacen
+# falta para que la pared deje de chocar: se quitan solo si se pide aparte.
+PIDS_PARCHE_EXTRA = ("-4005339927852508472",)          # LevelIceWallExport
+NOMBRES_PARCHE_EXTRA = ("LevelIceWallExport", "LevelIceWall")
 
 
 def _fl(x, defecto=0.0):
@@ -145,9 +154,15 @@ def analizar_avatar(env) -> dict:
 
 
 def analizar_pared(env) -> dict:
-    """Colisionadores y parche IceWall de una pared gloo."""
+    """Colisionadores y parche IceWall de una pared gloo.
+
+    El parche que de verdad hay que quitar es el MonoScript «IceWall»
+    (Path ID 5532336164867722471). Se busca primero por Path ID y, si el build
+    trae otro número, por nombre exacto. Los demás scripts de la familia
+    (LevelIceWallExport / LevelIceWall) se informan aparte, como opcionales.
+    """
     res = {"colisionadores": 0, "encendidos": 0, "icewall_objetos": 0,
-           "parche": [], "pids_colision": []}
+           "parche": [], "parche_extra": [], "pids_colision": []}
     for o, tt in bc.iter_objects(env):
         if not isinstance(tt, dict):
             continue
@@ -159,9 +174,18 @@ def analizar_pared(env) -> dict:
             res["pids_colision"].append(str(o.path_id))
         if "IceWall" in nm or "Gloo" in nm:
             res["icewall_objetos"] += 1
-        if nm in NOMBRES_PARCHE_ICEWALL:
-            res["parche"].append({"pid": str(o.path_id), "nombre": nm,
-                                  "tipo": o.type.name})
+        if o.type.name == "MonoScript":
+            pid = str(o.path_id)
+            ficha = {"pid": pid, "nombre": nm, "tipo": o.type.name}
+            if pid in PIDS_PARCHE_ICEWALL:
+                ficha["como"] = "Path ID"
+                res["parche"].append(ficha)
+            elif nm in NOMBRES_PARCHE_ICEWALL:
+                ficha["como"] = "nombre"
+                res["parche"].append(ficha)
+            elif pid in PIDS_PARCHE_EXTRA or nm in NOMBRES_PARCHE_EXTRA:
+                ficha["como"] = "Path ID" if pid in PIDS_PARCHE_EXTRA else "nombre"
+                res["parche_extra"].append(ficha)
     return res
 
 
@@ -206,7 +230,10 @@ def aplicar_antena_segura(pa: str, valor: float = 20.0, key: str = "",
                         "matrices": n, "valor": float(valor)})
         log.append(f"{tt.get('m_Name') or ob.path_id}: {n} matriz/matrices a e33 = {valor:g}")
     if not tocadas:
-        raise ValueError("no encontré matrices de bindPoses en este archivo")
+        raise ValueError(
+            "este archivo no trae bindPoses que cambiar. Normalmente significa que el "
+            "avatar va limpio (sin antena); si sabes que sí la lleva, usa el método "
+            "«Barrido» en la pestaña Avatares antena")
     out = bc.save_bundle(o.env)
     return out, log, {"matrices": tocadas, "mallas": detalle, "bytes": len(out)}
 
@@ -358,8 +385,13 @@ def chequear(pa: str, na: str, pb: str = "", nb: str = "", key: str = "",
 
 # --------------------------------------------------------------- reglas pared
 def reglas_pared(env, colliders: bool = True, icewall: bool = True,
-                 pids_extra=None, log: list | None = None) -> dict:
-    """Aplica las reglas de siempre a una pared gloo. Devuelve lo que hizo."""
+                 extra: bool = False, pids_extra=None, log: list | None = None) -> dict:
+    """Aplica las reglas de siempre a una pared gloo. Devuelve lo que hizo.
+
+    icewall=True quita el MonoScript «IceWall» (5532336164867722471), que es el
+    que hace que la pared choque. extra=True quita además LevelIceWallExport /
+    LevelIceWall, solo si tú lo pides.
+    """
     log = [] if log is None else log
     tocados = 0
     if colliders:
@@ -379,13 +411,77 @@ def reglas_pared(env, colliders: bool = True, icewall: bool = True,
 
     borrados = []
     if icewall:
-        pids = [str(x["pid"]) for x in analizar_pared(env).get("parche", [])]
+        ficha = analizar_pared(env)
+        lista = list(ficha.get("parche", []))
+        if extra:
+            lista += list(ficha.get("parche_extra", []))
+        pids = [str(x["pid"]) for x in lista]
         pids += [str(p) for p in (pids_extra or [])]
         pids = list(dict.fromkeys(pids))
         if pids:
             n, _ = bc.delete_objects(env, pids, log)
             borrados = pids
-            log.append(f"parche IceWall quitado: {n} objeto(s)")
+            nombres = ", ".join(sorted({x["nombre"] for x in lista})) or "extra"
+            log.append(f"parche IceWall quitado: {n} objeto(s) [{nombres}]")
+            log.append("Path IDs: " + ", ".join(pids))
         else:
             log.append("no hay parche IceWall que quitar en este archivo")
     return {"colliders": tocados, "borrados": borrados, "log": log}
+
+
+# --------------------------------------------------------------- firma del mod
+def firma_mod(env) -> dict:
+    """Huella de lo que el mod cambia, para comprobar que el traslado lo conserva.
+
+    No mira el contenedor (eso cambia con la plataforma): mira el contenido que el
+    mod mete dentro —antena (e33), huesos escalados / renombrados y recuentos—.
+    Si la firma del resultado es igual a la del mod, el traslado no perdió nada.
+    """
+    ava = analizar_avatar(env)
+    huesos = []
+    for o, tt in bc.iter_objects(env):
+        if not isinstance(tt, dict):
+            continue
+        md = tt.get("meshData")
+        if not isinstance(md, dict):
+            continue
+        malla = tt.get("m_Name") or str(o.path_id)
+        for i, b in enumerate(md.get("umaBones") or []):
+            if not isinstance(b, dict):
+                continue
+            sc = _escala(b)
+            if sc > 1.2:
+                huesos.append(f"{malla}|{i}|{b.get('name')}|{sc:.3f}")
+    antena = ava.get("antena") or {}
+    objetos = len({str(o.path_id) for o, tt in bc.iter_objects(env) if tt is not None})
+    return {"objetos": objetos,
+            "mallas": ava.get("mallas", 0),
+            "huesos": ava.get("huesos", 0),
+            "matrices": ava.get("matrices", 0),
+            "e33": round(_fl(antena.get("valor"), 1.0), 3),
+            "e33_matrices": antena.get("matrices", 0),
+            "huesos_escalados": sorted(huesos)}
+
+
+def comparar_firmas(a: dict, b: dict) -> list:
+    """Diferencias entre la firma del mod y la del resultado. [] = idéntica."""
+    dif = []
+    if a.get("objetos") != b.get("objetos"):
+        dif.append(f"objetos: {a.get('objetos')} en el mod, {b.get('objetos')} en el resultado")
+    ea, eb = _fl(a.get("e33"), 1.0), _fl(b.get("e33"), 1.0)
+    if abs(ea - eb) > 1e-3:
+        dif.append(f"antena e33: {ea:g} en el mod, {eb:g} en el resultado")
+    elif a.get("e33_matrices") != b.get("e33_matrices"):
+        dif.append(f"matrices con la antena puesta: {a.get('e33_matrices')} en el mod, "
+                   f"{b.get('e33_matrices')} en el resultado")
+    ha, hb = a.get("huesos_escalados") or [], b.get("huesos_escalados") or []
+    if ha != hb:
+        faltan = [x for x in ha if x not in hb][:4]
+        sobran = [x for x in hb if x not in ha][:4]
+        msg = "huesos escalados distintos"
+        if faltan:
+            msg += " · se perdió: " + ", ".join(faltan)
+        if sobran:
+            msg += " · apareció: " + ", ".join(sobran)
+        dif.append(msg)
+    return dif

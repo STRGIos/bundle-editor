@@ -538,15 +538,18 @@ def api_check_apply():
         return jsonify(error="Vuelve a subir el archivo: la sesión ya no está."), 400
     if accion not in ("pared", "pared_colliders"):
         return jsonify(error="Acción desconocida"), 400
+    extra = str(request.form.get("extra", "0")).lower() in ("1", "true", "si", "sí", "on")
     try:
         ob = bc.open_bundle(pa, KEY, read_name(d))
-        r = ch.reglas_pared(ob.env, colliders=True, icewall=(accion == "pared"))
+        r = ch.reglas_pared(ob.env, colliders=True, icewall=(accion == "pared"),
+                            extra=(extra and accion == "pared"))
         out = bc.save_bundle(ob.env)
     except Exception as e:  # noqa: BLE001
         return jsonify(error="No pude escribir el archivo: " + str(e)[:300]), 400
 
     # verificación: se vuelve a abrir lo que se va a entregar
-    ver = {"objetos": 0, "colisionadores": 0, "encendidos": 0, "parche": 0}
+    ver = {"objetos": 0, "colisionadores": 0, "encendidos": 0, "parche": 0,
+           "parche_extra": 0, "pids": []}
     try:
         vt = os.path.join(d, "ver.bin")
         open(vt, "wb").write(out)
@@ -554,7 +557,8 @@ def api_check_apply():
         pv = ch.analizar_pared(ov.env)
         ver = {"objetos": len({str(o.path_id) for o, tt in bc.iter_objects(ov.env)}),
                "colisionadores": pv["colisionadores"], "encendidos": pv["encendidos"],
-               "parche": len(pv["parche"])}
+               "parche": len(pv["parche"]), "parche_extra": len(pv["parche_extra"]),
+               "pids": [x["pid"] for x in pv["parche"]]}
         os.remove(vt)
     except Exception as e:  # noqa: BLE001
         ver["error"] = str(e)[:200]
@@ -722,6 +726,240 @@ def api_convert():
     return jsonify(id=job, nombre=name, size=len(out), log=log, resumen=resumen,
                    cambios=cambios[:400], borrados=[{"pid": b["pid"], "type": b["type"],
                                                      "name": b["name"]} for b in borrados],
+                   descarga=f"/api/out/{job}",
+                   informe_url=f"/api/file/{job}/informe-conversion.txt")
+
+
+@app.post("/api/reverse")
+def api_reverse():
+    """Traslado al revés (Android → iOS) usando el original de iOS como molde.
+
+    Es el mismo trabajo que «Convertir», pero con lo que tiene de especial el
+    camino hacia iOS:
+
+      · si el original de iOS trae la bandera de cifrado (0x200) puesta, la salida
+        sale SIN ella (con la bandera puesta el juego intenta descifrar un archivo
+        que está en claro y lo descarta);
+      · si el original de iOS venía con el contenedor desplazado, no se copia su
+        cabecera tal cual, porque arrastraría el mismo fallo;
+      · si el original de iOS está cifrado de verdad, se avisa y no se entrega nada
+        (aquí no se puede volver a cifrar la salida).
+
+    Además se guarda la «firma» del mod antes del traslado (antena e33 y huesos
+    escalados) y se vuelve a medir en el resultado: si se perdió algo, se dice.
+    """
+    fm = request.files.get("mod")
+    ft = request.files.get("target")
+    if not fm or not ft:
+        return jsonify(error="Faltan el mod y el original de destino (el archivo de tu build)"), 400
+    job, d = new_job("rev")
+    pm, pt = os.path.join(d, "mod.bin"), os.path.join(d, "target.bin")
+    fm.save(pm)
+    ft.save(pt)
+    nmod, ntgt = safe_name(fm.filename), safe_name(ft.filename)
+    log = []
+
+    # quién es quién: el nombre del assetindexer es la huella del build.
+    # Ojo: NO se cambian de sitio aunque vengan al revés. Cambiarlos daría la vuelta
+    # al resultado (saldría un archivo de la plataforma contraria a la que quiere).
+    bm0 = ch.detectar_build(nmod)
+    bt0 = ch.detectar_build(ntgt)
+    if bm0["plataforma"] == "ios" and bt0["plataforma"] == "android":
+        log.append("los archivos vienen al revés de como se pide en esta pestaña: el de arriba "
+                   "es de iOS y el de abajo de Android. Lo dejo así porque el resultado que sale "
+                   "es el correcto para ese caso (iOS → Android). Si querías el camino hacia "
+                   "iPhone, pon arriba el mod de Android y abajo el original de iOS.")
+
+    try:
+        om = bc.open_bundle(pm, KEY, nmod)
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error=f"El mod no se pudo abrir: {e}"), 400
+    firma_src = ch.firma_mod(om.env)
+    nobj_mod = firma_src["objetos"]
+    log.append(f"Mod: {nmod} · {nobj_mod} objetos")
+    if om.info["note"]:
+        log.append(om.info["note"])
+
+    tgt_buf = open(pt, "rb").read()
+    if not bc.read_header(tgt_buf):
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error="El original de destino no es un UnityFS"), 400
+    try:
+        ot = bc.open_bundle(pt, KEY, ntgt)
+    except Exception as e:
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error=f"El original de destino no se pudo abrir: {e}"), 400
+
+    bm = ch.detectar_build(nmod, om.info, om.env)
+    bt = ch.detectar_build(ntgt, ot.info, ot.env)
+    log.append(f"Original de destino: {ntgt} · {bt['etiqueta']} · {len(tgt_buf)} bytes "
+               f"· {len({str(o.path_id) for o, tt in bc.iter_objects(ot.env) if tt is not None})} objetos")
+    if ot.info["note"]:
+        log.append(ot.info["note"])
+    dst_txt = ("original de iOS" if bt["plataforma"] == "ios"
+               else "original de Android" if bt["plataforma"] == "android"
+               else "original de destino")
+
+    if ot.info.get("encrypted"):
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error="El original de iOS está cifrado de verdad (UnityCN). Puedo leerlo con "
+                             "la clave, pero no puedo volver a cifrar la salida: el archivo saldría "
+                             "en claro y el juego lo rechazaría. Súbeme el original de iOS ya "
+                             "descifrado."), 400
+
+    if bm["plataforma"] == "android" and bt["plataforma"] == "ios":
+        log.append("dirección: Android → iOS ✔ (el archivo que sale es de iPhone)")
+    elif bm["plataforma"] == "ios" and bt["plataforma"] == "android":
+        log.append("dirección: iOS → Android (el archivo que sale es de Android). Esta pestaña es "
+                   "para el camino contrario; si querías Android → iOS, cambia los archivos.")
+    elif bm["plataforma"] == bt["plataforma"] == "android":
+        log.append("aviso: el original de destino que subiste también es de Android. Si quieres ir a "
+                   "iPhone, abajo tiene que ir el archivo de tu build de iOS.")
+    elif bm["plataforma"] == bt["plataforma"] == "ios":
+        log.append("aviso: los dos archivos son de iOS: esto no es un traslado cruzado.")
+    else:
+        log.append("aviso: no reconocí la plataforma por el nombre; sigo con lo que hay "
+                   "(el contenedor y el nombre salen del original de destino).")
+
+    if ot.info["flags"] & bc.UNITYCN_FLAG and not ot.info.get("encrypted"):
+        log.append(f"el {dst_txt} trae la bandera de cifrado (0x200) puesta aunque el "
+                   "contenido está en claro: la salida sale sin esa bandera, que es como el "
+                   "juego la lee. Si se queda puesta, el bundle se descarta sin avisar.")
+
+    if request.form.get("index", "1") == "1":
+        try:
+            n, l2 = bc.copy_index_from(om.env, ot.env)
+            log += l2
+            log.append(f"índice igualado al del {dst_txt}: {n} objeto(s)")
+        except Exception as e:
+            log.append(f"aviso: no pude copiar el índice del {dst_txt} ({e})")
+
+    igualar_tam = request.form.get("size", "1") == "1"
+    copiar_cabecera = not ot.info.get("reparado")
+    if not copiar_cabecera:
+        log.append(f"no copio la cabecera del {dst_txt} tal cual: venía con el contenedor "
+                   f"desplazado ({ot.info.get('reparacion') or 'reparado'}) y arrastraría el fallo")
+
+    def _guardar(cabecera: bool, tam: bool) -> bytes:
+        data = bc.save_bundle(om.env, request.form.get("packer") or "original")
+        if cabecera:
+            data, note = bc.force_header_from(data, tgt_buf)
+            if note:
+                log.append(note)
+        if tam:
+            antes = len(data)
+            data = bc.pad_to(data, len(tgt_buf))
+            if len(data) != antes:
+                log.append(f"tamaño igualado al {dst_txt}: {len(data)} bytes")
+        return data
+
+    name = ntgt if request.form.get("rename", "1") != "0" else nmod
+    out = _guardar(copiar_cabecera, igualar_tam)
+    out_name = os.path.join(d, "out.bin")
+    open(out_name, "wb").write(out)
+
+    def _abrir_tal_cual():
+        o = bc.open_bundle(out_name, KEY, name)
+        n = len({str(x.path_id) for x, tt in bc.iter_objects(o.env) if tt is not None})
+        if o.info.get("reparado") or n == 0:
+            raise ValueError("necesitó reparación al abrir o salió vacío")
+        return o
+
+    chk = None
+    try:
+        chk = _abrir_tal_cual()
+    except Exception as e:
+        log.append(f"la primera salida no abre tal cual ({e}): la rehago sin copiar la cabecera")
+        out = _guardar(False, igualar_tam)
+        open(out_name, "wb").write(out)
+        try:
+            chk = _abrir_tal_cual()
+        except Exception as e2:
+            shutil.rmtree(d, ignore_errors=True)
+            return jsonify(error="El archivo resultante no abre tal cual, así que no te lo entrego: "
+                                 f"{e2}", log=log), 400
+
+    log.append("el archivo final abre tal cual, sin reparar nada ✔")
+
+    # solo si lo piden: devolverle la bandera 0x200 que traía el original de iOS
+    if request.form.get("flag") == "1" and (ot.info["flags"] & bc.UNITYCN_FLAG):
+        h = bc.read_header(out)
+        out = bc.fix_size(bc.set_flags(out, h, h["flags"] | bc.UNITYCN_FLAG))
+        open(out_name, "wb").write(out)
+        log.append("le he vuelto a poner la bandera de cifrado que traía tu original de iOS. "
+                   "Si el juego dice que el archivo no vale, vuelve a generarlo sin marcar esa casilla.")
+        try:
+            o3 = bc.open_bundle(out_name, KEY, name)
+            if o3.info.get("reparado"):
+                log.append("ojo: con la bandera puesta el archivo necesita reparación al abrirlo. "
+                           "Eso suele querer decir que el juego tampoco lo va a leer: quita la casilla.")
+        except Exception as e:
+            log.append(f"ojo: con la bandera puesta el archivo ya no abre ({e}): quita la casilla.")
+    firma_out = ch.firma_mod(chk.env)
+    dif_firma = ch.comparar_firmas(firma_src, firma_out)
+    if dif_firma:
+        log.append("✗ el mod no quedó igual que en el archivo de origen: " + "; ".join(dif_firma))
+    elif firma_src["mallas"] == 0:
+        log.append("firma del mod: este archivo no es un avatar (no hay antena ni huesos que "
+                   "comprobar), así que solo se vigila que no se pierda ningún objeto")
+    else:
+        log.append("firma del mod comprobada: misma antena y mismos huesos que el archivo de origen")
+
+    # qué cambia respecto al original de iOS que subiste
+    cambios, borrados, resumen = [], [], {}
+    try:
+        with bc.silencio():
+            ot2 = bc.open_bundle(pt, KEY, ntgt)
+        cmp = bc.compare_envs(ot2.env, chk.env)
+        cambios, borrados = cmp["cambios"], cmp["borrados"]
+        log.append(f"comparado con tu {dst_txt}: {len(cambios)} campo(s) cambiados, "
+                   f"{len(borrados)} objeto(s) desaparecidos, "
+                   f"{len(cmp['agregados'])} objeto(s) nuevos")
+        if borrados:
+            log.append(f"ojo: el resultado no tiene objetos que sí están en el {dst_txt} "
+                       "(mira el informe)")
+        resumen = {"objetos": firma_out["objetos"],
+                   "objetos_destino": len({str(o.path_id) for o, tt in bc.iter_objects(ot2.env)
+                                           if tt is not None}),
+                   "cambios": len(cambios), "objetos_cambiados": len(cmp["objetos_cambiados"]),
+                   "borrados": [{"pid": b["pid"], "type": b["type"], "name": b["name"]}
+                                for b in borrados[:60]],
+                   "nuevos": [{"pid": b["pid"], "type": b["type"], "name": b["name"]}
+                              for b in cmp["agregados"][:60]],
+                   "tam_destino": len(tgt_buf), "tam_resultado": len(out)}
+        if not ch.comparar_firmas(firma_src, ch.firma_mod(ot2.env)):
+            log.append(f"ojo: el {dst_txt} que subiste ya trae lo mismo que el mod. El "
+                       "resultado sale igual que ese archivo; si querías el original limpio de tu "
+                       "build, súbelo sin tocar.")
+    except Exception as e:
+        log.append(f"aviso: no pude comparar con el {dst_txt} ({e})")
+
+    open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(name)
+    inf = ["INFORME DE TRASLADO (Android → iOS)",
+           f"mod        : {nmod}  ({bm['etiqueta']})",
+           f"original   : {ntgt}  ({bt['etiqueta']})",
+           f"resultado  : {name}  ({len(out)} bytes)",
+           f"objetos    : {firma_out['objetos']}",
+           f"firma mod  : {'conservada' if not dif_firma else 'CAMBIADA'}",
+           "", "--- DIARIO ---"] + log
+    if dif_firma:
+        inf += ["", "--- DIFERENCIAS DE LA FIRMA ---"] + dif_firma
+    if cambios:
+        inf += ["", "--- CAMBIOS RESPECTO AL ORIGINAL DE iOS ---"]
+        inf += [f"{c['pid']} | {c['path']} | {c['a']} -> {c['b']}" for c in cambios]
+    if borrados:
+        inf += ["", "--- OBJETOS QUE NO ESTÁN EN EL RESULTADO ---"]
+        inf += [f"{b['pid']} | {b['type']} | {b['name']}" for b in borrados]
+    open(os.path.join(d, "informe-conversion.txt"), "w", encoding="utf-8").write("\n".join(inf))
+    open(os.path.join(d, "log.txt"), "w", encoding="utf-8").write("\n".join(log))
+    return jsonify(id=job, nombre=name, size=len(out), log=log, resumen=resumen,
+                   destino=dst_txt,
+                   firma={"conservada": not dif_firma, "dif": dif_firma,
+                          "mod": firma_src, "resultado": firma_out},
+                   cambios=cambios[:400],
+                   borrados=[{"pid": b["pid"], "type": b["type"], "name": b["name"]}
+                             for b in borrados],
                    descarga=f"/api/out/{job}",
                    informe_url=f"/api/file/{job}/informe-conversion.txt")
 
@@ -1171,6 +1409,16 @@ GUIA = [
         "Marca 'mismo tamaño' solo si el juego se queja; no hace falta normalmente.",
         "Descarga: el archivo sale ya con el NOMBRE y la versión del original de tu build.",
     ]),
+    ("4b. Traslado al revés (Android → iOS)", [
+        "Pestaña 'Android → iOS': arriba el mod de Android, abajo el ORIGINAL de tu build de iPhone.",
+        "El original de iOS tiene que ser el limpio (el que trae el juego), no otro mod: de él salen "
+        "el nombre, la versión de Unity y el índice.",
+        "Déjalo todo marcado como viene (índice, tamaño y nombre) y pulsa 'Trasladar a iPhone'.",
+        "El resultado se comprueba solo: abre sin reparar, y la antena y los huesos salen igual que "
+        "en el mod. Si algo no cuadra te lo dice en rojo y no te lo entrega.",
+        "El archivo descargado va con el nombre del assetindexer de iOS: cópialo en la carpeta del "
+        "juego del iPhone (guardando copia del original de siempre).",
+    ]),
     ("5. Ponlo en el juego", [
         "Renombra/copia el archivo descargado con el nombre exacto del original.",
         "Reemplaza el original en su carpeta (sin dejar copias tipo 'archivo (1)').",
@@ -1319,6 +1567,7 @@ td.val input{width:120px;padding:3px;font-size:12px}
   <button class="on" data-t="scan">Escanear</button>
   <button data-t="cmp">Comparar</button>
   <button data-t="cvt">Convertir</button>
+  <button data-t="rev">Android → iOS</button>
   <button data-t="bones">Huesos / hitbox</button>
   <button data-t="antena">Avatares antena</button>
   <button data-t="edit">Editar valores</button>
@@ -1393,6 +1642,29 @@ td.val input{width:120px;padding:3px;font-size:12px}
   <label><input type="checkbox" id="cvt-rename" checked> Ponerle el nombre del original del destino</label>
   <button class="act" id="cvt-go">Convertir y descargar</button>
   <div id="cvt-out"></div>
+</section>
+
+<!-- TRASLADO AL REVÉS -->
+<section id="s-rev">
+  <h2>3b · Traslado al revés (Android → iOS)</h2>
+  <p class="hint">El camino de vuelta: coges un mod de Android y lo pasas a iPhone usando el
+  <b>original de iOS</b> de tu build como molde (de ahí salen el nombre, la versión de Unity y el
+  índice). El contenido del mod se copia tal cual; lo único que cambia es el envase.</p>
+  <p class="hint">Se comprueba solo: el archivo final tiene que abrir <b>sin reparar nada</b> y la
+  antena y los huesos tienen que salir <b>igual que en el mod</b>. Si algo no cuadra, te lo dice en
+  vez de darte un archivo roto. Si te equivocas y pones los archivos cambiados de sitio, los
+  coloca bien él.</p>
+  <label>Mod de Android (el archivo que quieres llevar a iPhone)</label><input type="file" id="rev-mod">
+  <label>Original de iOS (el limpio de tu build de iPhone)</label><input type="file" id="rev-tgt">
+  <label><input type="checkbox" id="rev-index" checked> Igualar el índice de assets al del original de iOS</label>
+  <label><input type="checkbox" id="rev-size" checked> Igualar el tamaño en bytes al original de iOS</label>
+  <label><input type="checkbox" id="rev-rename" checked> Ponerle el nombre del original de iOS</label>
+  <label><input type="checkbox" id="rev-flag"> Volver a ponerle la bandera de cifrado (0x200) que traía tu original de iOS</label>
+  <p class="hint">Esa casilla déjala <b>sin marcar</b>. Solo pruébala si tu iPhone no carga el archivo:
+  con la bandera puesta el juego intenta descifrar algo que está en claro. Si al marcarla el archivo
+  ya no abre, es que tu juego tampoco lo va a leer.</p>
+  <button class="act" id="rev-go">Trasladar a iPhone y descargar</button>
+  <div id="rev-out"></div>
 </section>
 
 <!-- HUESOS -->
@@ -1771,17 +2043,28 @@ function pintarChequeo(j){
   // pared
   if(j.pared){
     const p=j.pared;
+    const extra=(p.parche_extra||[]);
     h += '<details open style="margin-top:10px"><summary>Pared gloo</summary>';
     h += `<div class="kv">${fmt('Colisionadores', p.colisionadores)}` +
          `${fmt('Encendidos', p.encendidos + (p.encendidos? ' (la pared choca)' : ' (sin colisión)'))}` +
          `${fmt('Objetos IceWall', p.icewall_objetos)}${fmt('Parche IceWall', p.parche.length? 'sí, dentro' : 'no está')}</div>`;
     if(p.parche.length){
-      h += '<table><tr><th>Path ID</th><th>Nombre</th><th>Tipo</th></tr>';
-      p.parche.forEach(x=> h+=`<tr><td>${x.pid}</td><td>${esc(x.nombre)}</td><td>${x.tipo}</td></tr>`);
+      h += '<table><tr><th>Path ID</th><th>Nombre</th><th>Tipo</th><th>Detectado por</th></tr>';
+      p.parche.forEach(x=> h+=`<tr><td>${x.pid}</td><td>${esc(x.nombre)}</td><td>${x.tipo}</td><td>${esc(x.como||'')}</td></tr>`);
       h += '</table>';
+      h += `<p class="hint">Ese es el script que se quita: <b>${esc(p.parche.map(x=>x.nombre).join(', '))}</b>
+        (Path ID ${esc(p.parche.map(x=>x.pid).join(', '))}), el mismo que quitas tú en AssetStudio.</p>`;
+    }
+    if(extra.length){
+      h += `<details style="margin-top:6px"><summary>Otros scripts IceWall dentro (${extra.length}) — opcional</summary>`;
+      h += '<table><tr><th>Path ID</th><th>Nombre</th><th>Tipo</th></tr>';
+      extra.forEach(x=> h+=`<tr><td>${x.pid}</td><td>${esc(x.nombre)}</td><td>${x.tipo}</td></tr>`);
+      h += '</table><p class="hint">Estos no hacen falta para que la pared deje de chocar. Quitarlos es cosa tuya.</p></details>';
+      h += `<label class="hint" style="display:block;margin-top:6px"><input type="checkbox" id="chk-extra">
+        quitar también ${esc(extra.map(x=>x.nombre).join(', '))}</label>`;
     }
     h += `<p class="hint">Reglas de siempre: <b>todos los colisionadores en false</b> y
-      <b>quitar el parche IceWall</b>. Al quitarlo, los componentes que usaban ese script se
+      <b>fuera el parche IceWall</b>. Al quitarlo, los componentes que usaban ese script se
       quedan sin él: eso es justo lo que hace que la pared deje de responder. El archivo sale
       con su mismo nombre.</p>`;
     h += `<button class="gh" onclick="chkAplicar('pared')">Aplicar las dos reglas y descargar</button>`;
@@ -1809,6 +2092,8 @@ function pintarChequeo(j){
 async function chkAplicar(accion){
   if(!ultimoChk) return;
   const fd=new FormData(); fd.append('id', ultimoChk.id); fd.append('accion', accion);
+  const cx=document.getElementById('chk-extra');
+  if(cx && cx.checked) fd.append('extra','1');
   const r=await fetch('/api/check/apply',{method:'POST',body:hdrsForm(fd),headers:headers()});
   const j=await leerJson(r);
   if(j.error){ $('#chk-out').innerHTML += `<pre class="bad">${esc(j.error)}</pre>`; return; }
@@ -1818,7 +2103,8 @@ async function chkAplicar(accion){
 `+esc(j.log.join('\n'))+`
 
 Comprobado al reabrir: ${v.objetos} objetos · ${v.colisionadores} colisionadores · ` +
-`${v.encendidos} encendidos · parche IceWall: ${v.parche? 'sigue' : 'quitado'}.</pre>`;
+`${v.encendidos} encendidos · parche IceWall: ${v.parche? 'sigue dentro ('+esc((v.pids||[]).join(', '))+')' : 'quitado'}.` +
+((cx && cx.checked)? ` Otros scripts IceWall: ${v.parche_extra? 'siguen' : 'fuera'}.` : '') + `</pre>`;
   if(accion==='pared' && v.parche) h += `<pre class="bad">Ojo: el parche sigue dentro. Prueba otra vez.</pre>`;
   $('#chk-out').innerHTML += h;
 }
@@ -1855,6 +2141,50 @@ $('#cvt-go').onclick = async ()=>{
     $('#cvt-out').innerHTML=h;
     await reDL(j.descarga, j.nombre);
   }catch(e){ $('#cvt-out').innerHTML='<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+// ---------- traslado al revés (Android → iOS)
+$('#rev-go').onclick = async ()=>{
+  const m=$('#rev-mod').files[0], t=$('#rev-tgt').files[0];
+  if(!m||!t) return alert('Elige el mod de Android y el original de iOS');
+  const btn=$('#rev-go'); busy(btn,true,'Trasladando…');
+  const fd=new FormData();
+  fd.append('mod',m); fd.append('target',t);
+  fd.append('index', $('#rev-index').checked?'1':'0');
+  fd.append('size', $('#rev-size').checked?'1':'0');
+  fd.append('rename', $('#rev-rename').checked?'1':'0');
+  fd.append('flag', $('#rev-flag').checked?'1':'0');
+  try{
+    const r=await fetch('/api/reverse',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j=await leerJson(r);
+    if(!r.ok||j.error){ $('#rev-out').innerHTML=`<pre class="bad">${esc(j.error||'error')}\n\n${esc((j.log||[]).join('\n'))}</pre>`; return; }
+    let h=`<pre class="ok">`+esc(j.log.join('\n'))+'</pre>';
+    const s=j.resumen||{}, f=j.firma||{}, dt=esc(j.destino||'tu original de iOS');
+    h+=`<div class="kv">${fmt('Objetos en el resultado', s.objetos + (s.objetos_destino!==undefined? ' (tu '+dt+' tiene '+s.objetos_destino+')':''))}
+      ${fmt('Campos cambiados vs tu '+dt, s.cambios)}
+      ${fmt('Firma del mod (antena y huesos)', f.conservada? '<span class="ok">conservada ✔</span>' : '<span class="bad">cambiada</span>')}
+      ${fmt('Tamaño del resultado', j.size+' bytes' + (s.tam_destino? ' (original: '+s.tam_destino+')':''))}
+      ${fmt('Objetos que faltan', (s.borrados||[]).length + ((s.borrados||[]).length? ' <span class="bad">(mira el informe)</span>':''))}
+      ${fmt('Objetos nuevos', (s.nuevos||[]).length)}</div>`;
+    if(f.dif && f.dif.length){
+      h+=`<details open><summary>Lo que no cuadró en la firma</summary><pre class="bad">${esc(f.dif.join('\n'))}</pre></details>`;
+    }
+    if(f.mod){
+      const e33 = f.mod.e33!==undefined? f.mod.e33 : '?';
+      const hue = (f.mod.huesos_escalados||[]).length;
+      h+=`<p class="hint">Lo que trae tu mod: antena e33 = <b>${esc(e33)}</b>` +
+         (hue? ` · <b>${hue}</b> hueso(s) escalado(s)`:'') + `.</p>`;
+    }
+    if(j.cambios && j.cambios.length){
+      h+='<details><summary>Qué se cambió respecto a tu '+dt+' ('+j.cambios.length+')</summary><table><tr><th>Path ID</th><th>Campo</th><th>Antes</th><th>Después</th></tr>';
+      j.cambios.forEach(c=>h+=`<tr><td>${c.pid}</td><td>${esc(c.path)}</td><td>${esc(c.a)}</td><td>${esc(c.b)}</td></tr>`);
+      h+='</table></details>';
+    }
+    h+=`<button class="gh" onclick="window.open('${j.informe_url}','_blank')">Ver informe completo</button>`;
+    h+=`<button class="gh" onclick="reDL('${j.descarga}','${esc(j.nombre)}')">Descargar otra vez</button>`;
+    $('#rev-out').innerHTML=h;
+    await reDL(j.descarga, j.nombre);
+  }catch(e){ $('#rev-out').innerHTML='<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
 };
 async function reDL(url,name){

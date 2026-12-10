@@ -656,13 +656,45 @@ def bone_list(env):
 # --------------------------------------------------------------------------
 # guardar
 # --------------------------------------------------------------------------
-def save_bundle(env, packer="original"):
-    with silencio():
+def save_bundle(env, packer="original", objetos_esperados: int | None = None):
+    """Empaqueta y COMPRUEBA que el resultado se abre de verdad, sin repararlo.
+
+    UnityPy guarda con `packer="original"` reutilizando el trozo original, y en
+    algunos bundles eso produce un archivo que solo se abre si antes lo reparas
+    (el juego no repara nada: se lo come y falla). Aquí se prueba el resultado
+    tal cual y, si no abre, se reempaqueta limpio. Devuelve los bytes buenos.
+    """
+    orden = []
+    for pk in (packer, "lz4", "none"):
+        if pk and pk not in orden:
+            orden.append(pk)
+    primero = None
+    cargable = None
+    for pk in orden:
         try:
-            out = env.file.save(packer=packer)
-        except Exception:
-            out = env.file.save()
-    return fix_size(strip_encrypt_flag(out))
+            with silencio():
+                try:
+                    out = env.file.save(packer=pk)
+                except Exception:  # noqa: BLE001
+                    out = env.file.save()
+            out = fix_size(strip_encrypt_flag(out))
+        except Exception:  # noqa: BLE001
+            continue
+        if primero is None:
+            primero = out
+        chk, n, _ = _try_load(out)
+        if chk is None or n == 0:
+            continue
+        if cargable is None:
+            cargable = out
+        if objetos_esperados is None or n == objetos_esperados:
+            return out
+    if cargable is not None:
+        return cargable
+    if primero is not None:
+        return primero
+    with silencio():
+        return fix_size(strip_encrypt_flag(env.file.save()))
 
 
 def force_header_from(out: bytes, target_buf: bytes):
