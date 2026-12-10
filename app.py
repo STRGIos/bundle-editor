@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ANGXL Studio — editor web de bundles UnityFS.
+Bundle Studio — editor web de bundles UnityFS.
 
 Qué hace:
   · Abre bundles UnityFS (assetindexer, .bundle, cualquiera con firma UnityFS).
@@ -35,6 +35,7 @@ from flask.json.provider import DefaultJSONProvider
 
 import bundlecore as bc
 import antena as an
+import colores as co
 import chequeo as ch
 import holo
 import paredes
@@ -58,6 +59,14 @@ class _JSONSeguro(DefaultJSONProvider):
 
 
 app.json = _JSONSeguro(app)
+
+
+def _utf(txt) -> str:
+    """Texto seguro para escribir a disco (UnityPy deja surrogates sueltos)."""
+    if not isinstance(txt, str):
+        txt = str(txt)
+    return txt.encode("utf-8", "replace").decode("utf-8")
+
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_MB", "300")) * 1024 ** 2
 UP = os.environ.get("WORK_DIR", "/tmp/bundle-work")
 os.makedirs(UP, exist_ok=True)
@@ -448,8 +457,150 @@ def api_dump():
         data[str(o.path_id)] = {"type": o.type.name, "name": bc.obj_name(o, tt),
                                 "typetree": tt}
     out = {"archivo": name, "info": op.info, "objetos": data}
-    blob = json.dumps(out, ensure_ascii=False, indent=1, default=str).encode()
+    blob = json.dumps(out, ensure_ascii=False, indent=1, default=str).encode("utf-8", "replace")
     return download(blob, re.sub(r"\.[^.]+$", "", name) + ".dump.json")
+
+
+_RE_BONE = re.compile(r"^meshData\.umaBones\[(\d+)\]\.(.+)$")
+
+
+def _zona_por_pos(mesh, bi):
+    """Zona aproximada según DÓNDE está colocado el hueso, no según su nombre.
+
+    Los aimbots renombran un hueso cualquiera a «bone_Head» y lo cuelgan de la
+    columna: por el nombre diría «cabeza», pero por la posición está en el cuello.
+    Aquí se mide la distancia respecto al hueso del cuello y se clasifica.
+    """
+    bones = mesh.get("bones") or []
+    if bi < 0 or bi >= len(bones):
+        return ""
+    pos = bones[bi].get("pos") or [0, 0, 0]
+    t = abs(float(pos[0] or 0))
+    cuello = next((x for x in bones
+                   if (x.get("name") or "").lower() == "bone_neck"), None)
+    if not cuello:
+        return ""
+    n = abs(float((cuello.get("pos") or [0])[0] or 0)) or 0.14
+    r = t / n
+    if r < 0.5:
+        return "pecho"
+    if r < 1.2:
+        return "cuello"
+    if r < 2.2:
+        return "cabeza"
+    return "encima de la cabeza"
+
+
+def _anotar_cambios(cambios, env):
+    """Añade a cada cambio el hueso y la zona a la que pertenece."""
+    try:
+        meshes = {str(m["pid"]): m for m in bc.bone_list(env)}
+    except Exception:  # noqa: BLE001
+        return
+    for c in cambios:
+        m = _RE_BONE.match(str(c.get("path") or ""))
+        if not m:
+            continue
+        bi = int(m.group(1))
+        mesh = meshes.get(str(c.get("pid")))
+        if not mesh:
+            continue
+        bones = mesh.get("bones") or []
+        if bi >= len(bones):
+            continue
+        b = bones[bi]
+        c["hueso"] = b.get("name") or ""
+        c["campo"] = m.group(2)
+        c["zona"] = _zona_por_pos(mesh, bi) or b.get("zona") or ""
+        c["malla"] = mesh.get("mesh") or mesh.get("name") or ""
+
+
+def _resumen_mod(cambios, res, env):
+    """Frase corta: qué es este mod y qué zona toca. Para no perderse."""
+    out = []
+    try:
+        meshes = {str(m["pid"]): m for m in bc.bone_list(env)}
+    except Exception:  # noqa: BLE001
+        meshes = {}
+
+    # 1) antena (matrices e33)
+    ant = {}
+    for c in cambios:
+        mm = re.match(r"^meshData\.bindPoses\[(\d+)\]\.e33$", str(c.get("path") or ""))
+        if not mm:
+            continue
+        idx = int(mm.group(1))
+        ant.setdefault(idx, []).append(c)
+    for idx, cs in sorted(ant.items()):
+        vals = sorted({str(c.get("b")) for c in cs})
+        horm = [c for c in cs if "Male" in str(c.get("name") or "")]
+        muj = [c for c in cs if "Female" in str(c.get("name") or "")]
+        if idx == 0:
+            out.append("Antena: la matriz 0 (hueso de la antena, bone_Spine1) pasa a %s. "
+                       "Es la receta buena: el cuerpo NO se deforma."
+                       % ", ".join(vals))
+        else:
+            out.append("Antena rara: toca la matriz %d (no la 0) con valor %s. "
+                       "Esto suele deformar el avatar." % (idx, ", ".join(vals)))
+        if len(cs) > 6:
+            out.append("Ojo: toca %d matrices de golpe (%d hombre / %d mujer). Si son todas, "
+                       "el cuerpo se estira entero." % (len(cs), len(horm), len(muj)))
+
+    # 2) huesos renombrados / recolocados (aimbot)
+    grupos = {}
+    for c in cambios:
+        if c.get("campo") != "name":
+            continue
+        if str(c.get("b") or "").lower() not in ("bone_head", "bone_neck"):
+            continue
+        mm = re.search(r"\[(\d+)\]", c["path"] or "")
+        if not mm:
+            continue
+        pid, bi = str(c.get("pid")), int(mm.group(1))
+        mesh = meshes.get(pid) or {}
+        zona = _zona_por_pos(mesh, bi) or "?"
+        malla = str(mesh.get("mesh") or mesh.get("name") or "")
+        gen = "hombre" if "Male" in malla else ("mujer" if "Female" in malla else "")
+        esc_ = ""
+        for x in cambios:
+            if str(x.get("pid")) == pid and str(x.get("path", "")).endswith(
+                    "umaBones[%d].scale.x" % bi):
+                try:
+                    esc_ = "%.3g" % float(x.get("b"))
+                except Exception:  # noqa: BLE001
+                    esc_ = str(x.get("b"))
+        g = grupos.setdefault(zona, {"esc": {}, "padre": set()})
+        if esc_ and gen:
+            g["esc"][gen] = esc_
+        elif esc_:
+            g["esc"]["única"] = esc_
+
+    for zona, g in grupos.items():
+        escs = " / ".join("%s %s" % (k, v) if k != "única" else v
+                          for k, v in g["esc"].items())
+        out.append("Aimbot de %s: lleva un hueso falso llamado bone_Head dentro de esa zona%s. "
+                   "El juego lo cuenta como cabeza al disparar ahí."
+                   % (zona.upper(), (", escala " + escs) if escs else ""))
+    if res.get("borrados"):
+        out.append("Se borraron %d objeto(s) respecto al original." % len(res["borrados"]))
+    if res.get("agregados"):
+        out.append("Se añadieron %d objeto(s)." % len(res["agregados"]))
+    if not out:
+        out.append("Sin cambios de huesos ni de antena: el mod toca otros campos "
+                   "(materiales, partículas, etc.).")
+    return out
+
+
+def _corto(e, es_mod=False):
+    """Mensaje corto para la web: sin la lista de intentos internos."""
+    completo = str(e)
+    t = completo.split(" Probé:")[0].strip()
+    if "descomprimen" in completo or "dañado" in completo or "corrupt" in completo.lower():
+        extra = ("Ese archivo viene corrupto de origen: los bloques de datos no se "
+                 "descomprimen, así que no hay nada que comparar. Pide otra copia del ")
+        return t + " " + extra + ("mod (la que tienes está mal escrita)." if es_mod
+                                  else "original.")
+    return t
 
 
 @app.post("/api/compare")
@@ -468,12 +619,12 @@ def api_compare():
         oa = bc.open_bundle(pa, KEY, na)
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
-        return jsonify(error=f"No pude abrir el ORIGINAL: {e}"), 400
+        return jsonify(error=f"No pude abrir el ORIGINAL: {_corto(e)}"), 400
     try:
         ob = bc.open_bundle(pb, KEY, nb)
     except Exception as e:
         shutil.rmtree(d, ignore_errors=True)
-        return jsonify(error=f"No pude abrir el MODIFICADO: {e}"), 400
+        return jsonify(error=f"No pude abrir el MODIFICADO: {_corto(e, es_mod=True)}"), 400
 
     res = bc.compare_envs(oa.env, ob.env)
     if res["objetos_a"] == 0:
@@ -495,26 +646,26 @@ def api_compare():
         return i
 
     cambios = res["cambios"]
+    _anotar_cambios(cambios, ob.env)
     payload = {"id": job, "a": finfo(oa, na), "b": finfo(ob, nb),
+               "resumen_mod": _resumen_mod(cambios, res, ob.env),
                "cambios": cambios, "objetos_cambiados": res["objetos_cambiados"],
                "borrados": res["borrados"], "agregados": res["agregados"],
                "indice": res["indice"], "solo_original": res["solo_original"],
-               "solo_mod": res["solo_mod"], "truncado": res.get("truncado", False),
-               "total_borrados": res.get("total_borrados", len(res["borrados"])),
-               "total_agregados": res.get("total_agregados", len(res["agregados"]))}
-    informe = build_report(payload, na, nb)
+               "solo_mod": res["solo_mod"]}
+    informe = "RESUMEN DEL MOD\n" + "=" * 60 + "\n"
+    informe += "\n".join("  · " + x for x in payload["resumen_mod"]) + "\n\n"
+    informe += build_report(payload, na, nb)
     payload["informe"] = informe
     reglas = [{"pid": c["pid"], "name": c["name"], "type": c["type"],
                "path": c["path"], "value": c["b"]} for c in cambios]
     payload["reglas"] = reglas
-    # las paredes traen textos con bytes sueltos (UTF-16 raro): se escriben con
-    # reemplazo para que el informe salga igual en vez de tumbar la petición
-    open(os.path.join(d, "informe.txt"), "w", encoding="utf-8", errors="replace").write(informe)
-    open(os.path.join(d, "cambios.json"), "w", encoding="utf-8", errors="replace").write(
+    open(os.path.join(d, "informe.txt"), "w", encoding="utf-8").write(_utf(informe))
+    open(os.path.join(d, "cambios.json"), "w", encoding="utf-8").write(_utf(
         json.dumps({"archivo_original": na, "archivo_modificado": nb,
                     "cambios": cambios, "borrados": res["borrados"],
                     "agregados": res["agregados"], "reglas": reglas},
-                   ensure_ascii=False, indent=1, default=str))
+                   ensure_ascii=False, indent=1)))
     payload["descargas"] = {"txt": f"/api/file/{job}/informe.txt",
                             "json": f"/api/file/{job}/cambios.json",
                             "reglas": f"/api/file/{job}/reglas.json"}
@@ -1256,56 +1407,29 @@ def api_antena_apply():
     if not fs:
         return jsonify(error="Sube al menos un archivo"), 400
     try:
-        valor = float((request.form.get("valor") or "100").replace(",", "."))
+        valor = float((request.form.get("valor") or "20").replace(",", "."))
     except Exception:
-        return jsonify(error="El valor de e33 tiene que ser un número (ej.: 100)"), 400
-    modo = request.form.get("modo") or "uno"
-    if modo not in ("uno", "todas"):
-        modo = "uno"
+        return jsonify(error="El valor de e33 tiene que ser un número (ej.: 20)"), 400
+    modo = (request.form.get("modo") or "antena").strip().lower()
+    if modo not in ("antena", "huesos", "uno", "todas"):
+        modo = "antena"
+    huesos = [x for x in str(request.form.get("huesos") or "").replace(";", ",").split(",")
+              if x.strip()]
     profundo = _flag("profundo")
-    perfil = _perfil_form()
-    if perfil is None:
+    guardadas = _perfil_form()
+    if guardadas is None:
         return jsonify(error="Las reglas por archivo no son JSON válido"), 400
+    # lo que vale es lo que hay en pantalla; las reglas guardadas solo mandan por nombre
+    perfil = {"por_defecto": {"valor": valor, "modo": modo, "profundo": profundo},
+              "reglas": (guardadas or {}).get("reglas") or []}
 
-    metodo = (request.form.get("metodo") or "seguro").strip().lower()
-    if metodo not in ("seguro", "barrido"):
-        metodo = "seguro"
     log, detalle, salidas = [], [], []
-    if valor > 100:
-        log.append("Aviso: e33 = %g es un valor alto. Lo normal es 20–100; las antenas "
-                   "antiguas traían 3000 y por eso se notan tanto en el juego." % valor)
     for f in fs:
         nombre = safe_name(f.filename)
-        v, m, pf = an.regla_para(nombre, perfil) if perfil else (valor, modo, profundo)
+        v, m, pf = an.regla_para(nombre, perfil)
         raw = f.read()
-        if metodo == "seguro":
-            tmp = os.path.join(UP, "tmp-" + uuid.uuid4().hex[:10] + ".bundle")
-            open(tmp, "wb").write(raw)
-            log2 = []
-            try:
-                data, log2, resumen = ch.aplicar_antena_segura(tmp, v, KEY)
-            except Exception as e:  # noqa: BLE001
-                log.extend(log2)
-                log.append("%s: modo seguro no pudo · %s" % (nombre, str(e)[:200]))
-                detalle.append({"nombre": nombre, "ok": False, "motivo": str(e)[:200]})
-                continue
-            finally:
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-            ver = an.verificar(raw, data, v, pf)
-            salidas.append((nombre, data))
-            log.extend(log2)
-            log.append("%s: %d matriz/matrices a e33 = %g · verificado %d/%d · %d bytes"
-                       % (nombre, resumen["matrices"], v, ver["e33_ok"],
-                          ver["matrices"], len(data)))
-            detalle.append({"nombre": nombre, "ok": True, "valor": v, "modo": "seguro",
-                            "profundo": False, "cambios": [], "resumen": resumen,
-                            "verificacion": ver})
-            continue
         try:
-            data, cambios, resumen = an.aplicar(raw, v, m, pf)
+            data, cambios, resumen = an.aplicar(raw, v, m, pf, huesos)
         except an.AntenaError as e:
             log.append("%s: %s" % (nombre, e))
             detalle.append({"nombre": nombre, "ok": False, "motivo": str(e)})
@@ -1316,13 +1440,14 @@ def api_antena_apply():
             continue
         ver = an.verificar(raw, data, v, pf)
         salidas.append((nombre, data))
-        log.append("%s: %d matriz/matrices a e33 = %g · %d bytes cambiados · "
+        log.append("%s: %d matriz/matrices a e33 = %g (%s) · %d bytes cambiados · "
                    "verificado %d/%d · %d bytes"
-                   % (nombre, resumen["tocadas"], v, ver["bytes_distintos"],
-                      ver["e33_ok"], ver["matrices"], len(data)))
+                   % (nombre, resumen["tocadas"], v, resumen.get("nota") or m,
+                      ver["bytes_distintos"], ver["e33_ok"], ver["matrices"], len(data)))
         detalle.append({"nombre": nombre, "ok": True, "valor": v, "modo": m,
                         "profundo": bool(pf), "cambios": cambios,
-                        "resumen": resumen, "verificacion": ver})
+                        "resumen": resumen, "verificacion": ver,
+                        "huesos": resumen.get("huesos") or []})
 
     if not salidas:
         return jsonify(error="No se pudo aplicar a ningún archivo", log=log, detalle=detalle), 400
@@ -1340,13 +1465,65 @@ def api_antena_apply():
             informe.append("%s  e33 = %g  modo %s%s"
                            % (d["nombre"], d["valor"], d["modo"],
                               " (escaneo profundo)" if d.get("profundo") else ""))
+            if d.get("huesos"):
+                informe.append("   huesos tocados: %s" % ", ".join(d["huesos"]))
             for c in d["cambios"]:
-                informe.append("   · Path ID %s · %d matrices · %s -> %g"
-                               % (c["path_id"], c["matrices"], c.get("antes"), c["despues"]))
+                informe.append("   · Path ID %s · %d matrices · %s -> %g%s"
+                               % (c["path_id"], c["matrices"], c.get("antes"), c["despues"],
+                                  (" · " + ", ".join(c["huesos"])) if c.get("huesos") else ""))
         else:
             informe.append("%s  SIN CAMBIOS: %s" % (d["nombre"], d.get("motivo", "")))
     paquete = an.zip_de(salidas + [("_informe-antena.txt", "\n".join(informe).encode("utf-8"))])
     return download(paquete, "avatares-antena.zip", log, cab)
+
+
+# ---------------------------------------------------------------- colores
+@app.post("/api/colores/scan")
+def api_colores_scan():
+    """Lista los colores del bundle: materiales y partículas (efectos)."""
+    f = request.files.get("file")
+    if not f:
+        return jsonify(error="Sube un bundle"), 400
+    raw = f.read()
+    try:
+        d = co.listar(raw)
+    except co.ColorError as e:
+        return jsonify(error=str(e)), 400
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude leer los colores: %s" % e), 400
+    d["nombre"] = safe_name(f.filename)
+    d["peso"] = len(raw)
+    d["paleta"] = {k: v for k, v in (
+        ("rojo", "#FF2020"), ("sangre", "#8B0000"), ("naranja", "#FF7A00"),
+        ("dorado", "#FFC400"), ("amarillo", "#FFE600"), ("lima", "#A6FF00"),
+        ("verde", "#00FF66"), ("cyan", "#00E5FF"), ("celeste", "#3FA9FF"),
+        ("azul", "#0044FF"), ("violeta", "#8A2BE2"), ("morado", "#C400FF"),
+        ("rosa", "#FF2FA8"), ("blanco", "#FFFFFF"), ("hielo", "#BFE9FF"),
+        ("negro", "#000000"))}
+    return jsonify(d)
+
+
+@app.post("/api/colores/apply")
+def api_colores_apply():
+    """Aplica los colores elegidos y devuelve el bundle con el mismo nombre."""
+    f = request.files.get("file")
+    if not f:
+        return jsonify(error="Sube el bundle otra vez"), 400
+    try:
+        cambios = json.loads(request.form.get("cambios") or "[]")
+    except Exception:
+        return jsonify(error="Los colores no son JSON válido"), 400
+    if not cambios:
+        return jsonify(error="No hay ningún color marcado"), 400
+    raw = f.read()
+    nombre = safe_name(f.filename)
+    try:
+        data, log = co.aplicar(raw, cambios)
+    except co.ColorError as e:
+        return jsonify(error=str(e)), 400
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude aplicar los colores: %s" % e), 400
+    return download(data, nombre, log)
 
 
 # ------------------------------------------------- paredes gloo (sin comparar)
@@ -1683,7 +1860,29 @@ GUIA = [
         "Un archivo con 0 objetos no hace nada: compruébalo antes de meterlo al juego.",
         "Prueba con cuenta secundaria y guarda copia del original.",
     ]),
-    ("8. Ponerle clave a tu web (que solo entres tú)", [
+    ("8. Antena sin deformar el cuerpo", [
+        "Ve a la pestaña «Avatares antena» y sube el avatar.",
+        "Deja el modo «Solo el hueso de la antena» (viene así por defecto).",
+        "La fuerza: 20 es la normal, 40 grande, 80 enorme. Empieza por 20.",
+        "Dale a Analizar: te dice qué hueso es el de la antena en ese archivo (bone_Spine1) y si ya trae valor.",
+        "Aplicar y descargar. Si el archivo venía deformado de antes, la web lo normaliza en la misma pasada.",
+        "NO uses «Todas las matrices»: eso estira el avatar entero, es el bug del vídeo.",
+    ]),
+    ("9. Saber qué estás modificando (cabeza / cuello / pecho)", [
+        "En Comparar, arriba del todo sale «Qué es este mod, en claro».",
+        "Ejemplo: «Aimbot de CUELLO: hueso falso bone_Head en esa zona, escala 1.56».",
+        "La tabla de cambios trae una columna Zona y otra Hueso: filtra por head, cuello, pecho…",
+        "La zona se calcula por dónde está colocado el hueso, no por su nombre (los aimbots renombran cosas).",
+        "Para pasarlo a otro archivo: baja a «Aplicar estos cambios a otro bundle», sube tu original limpio y dale.",
+    ]),
+    ("10. Colores y hologramas", [
+        "Pestaña «Colores / hologramas» → sube el bundle del efecto (balas, gloo, aura).",
+        "Buscar colores: salen todos los materiales y el color inicial de las partículas.",
+        "Filtra por nombre (gloo, bala, IceWall…) para encontrar el tuyo.",
+        "Marca solo lo que quieras cambiar, pinta con la paleta o con el selector y dale a Aplicar.",
+        "Si el efecto sigue saliendo blanco, ese color va en la textura: eso no se cambia desde aquí.",
+    ]),
+    ("11. Ponerle clave a tu web (que solo entres tú)", [
         "En Render, entra a tu servicio bundle-studio → pestaña Environment.",
         "Add Environment Variable → Key: ACCESS_KEYS · Value: la clave que quieras (12+ caracteres).",
         "Save Changes: Render vuelve a desplegar solo en 1 o 2 minutos.",
@@ -1714,6 +1913,13 @@ input:focus{outline:0;border-color:var(--ac)}
 button{width:100%;margin-top:14px;background:var(--ac);color:#06202e;border:0;font-weight:700;
 font-size:15px;padding:12px;border-radius:9px;cursor:pointer}
 .e{color:var(--bad);font-size:13px;margin:12px 0 0}
+.sw{display:inline-block;width:24px;height:24px;border-radius:6px;border:1px solid #222;cursor:pointer;margin:2px}
+.sw.on{outline:2px solid var(--ac);outline-offset:1px}
+.mats{max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:9px}
+.mats table{margin:0}
+.mats thead th{position:sticky;top:0;background:var(--panel);z-index:1}
+.pill{display:inline-block;font-size:11px;border-radius:20px;padding:1px 8px;border:1px solid var(--line);color:var(--mut)}
+.pill.holo{border-color:#2b6c4a;color:#6de0a4}
 </style></head><body>
 <form class="card" method="post" action="/login">
   <h1>Bundle Studio</h1>
@@ -1785,45 +1991,33 @@ tr.off td{opacity:.4}
 td.val input{width:120px;padding:3px;font-size:12px}
 .tags{display:inline-block;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:var(--mut);margin-left:4px}
 .res{border:1px solid var(--line);border-radius:9px;padding:8px 10px;margin-top:8px;font-size:13px}
-.tabsep{width:1px;align-self:stretch;background:var(--line);margin:0 4px}
-.que{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0 14px;background:#0b0d11}
-.que div{display:grid;grid-template-columns:130px 1fr;gap:8px;font-size:13px;padding:3px 0}
-.que b{color:var(--ac);font-weight:600}
-.que span{color:#cfd5e0}
-.sw{display:inline-block;width:24px;height:24px;border-radius:6px;border:1px solid #222;cursor:pointer;margin:2px}
-.sw.on{outline:2px solid var(--ac);outline-offset:1px}
-.mats{max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:9px}
-.mats table{margin:0}
-.mats thead th{position:sticky;top:0;background:var(--panel);z-index:1}
-.pill{display:inline-block;font-size:11px;border-radius:20px;padding:1px 8px;border:1px solid var(--line);color:var(--mut)}
-.pill.holo{border-color:#2b6c4a;color:#6de0a4}
 </style></head><body>
 
 <!--SALIR--><h1>Bundle Studio</h1>
 <p class="s">Paredes traspasables · hologramas · antenas · huesos · traslados</p>
 
 <div class="tabs">
-  <button class="on" data-t="pared">Paredes traspasables</button>
-  <button data-t="holo">Hologramas</button>
-  <span class="tabsep"></span>
-  <button data-t="antena">Avatares antena</button>
-  <button data-t="bones">Huesos / hitbox</button>
-  <span class="tabsep"></span>
-  <button data-t="scan">Escanear</button>
+  <button class="on" data-t="scan">Escanear</button>
+  <button data-t="pared">Paredes traspasables</button>
+  <button data-t="cmp">Comparar</button>
   <button data-t="check">Chequear</button>
   <span class="tabsep"></span>
   <button data-t="cvt">Convertir</button>
   <button data-t="rev">Android → iOS</button>
   <span class="tabsep"></span>
-  <button data-t="cmp">Comparar</button>
-  <button data-t="edit">Editar valores</button>
+  <button data-t="bones">Huesos / hitbox</button>
+  <button data-t="antena">Avatares antena</button>
   <span class="tabsep"></span>
+  <button data-t="holo">Hologramas</button>
+  <button data-t="colores">Colores / efectos</button>
+  <span class="tabsep"></span>
+  <button data-t="edit">Editar valores</button>
   <button data-t="key">Clave</button>
   <button data-t="help">Guía</button>
 </div>
 
 <!-- PAREDES GLOO -->
-<section class="on" id="s-pared">
+<section id="s-pared">
   <h2>Paredes gloo traspasables</h2>
   <div class="que">
     <div><b>Qué hace</b><span>Aplica siempre las mismas dos reglas: <b>todos los colisionadores a
@@ -1862,6 +2056,227 @@ td.val input{width:120px;padding:3px;font-size:12px}
   </details>
 </section>
 
+<!-- ESCANEAR -->
+<section class="on" id="s-scan">
+  <h2>1 · Escanear un bundle</h2>
+  <label>Archivo</label>
+  <input type="file" id="scan-file">
+  <button class="act" id="scan-go">Escanear</button>
+  <div id="scan-out"></div>
+</section>
+
+<!-- COMPARAR -->
+<section id="s-cmp">
+  <h2>2 · Comparar original vs modificado</h2>
+  <label>Original (limpio)</label><input type="file" id="cmp-a">
+  <label>Modificado</label><input type="file" id="cmp-b">
+  <button class="act" id="cmp-go">Comparar</button>
+  <div id="cmp-out"></div>
+  <div id="cmp-rep" style="display:none;margin-top:16px;border-top:1px solid var(--line);padding-top:10px">
+    <h2>Aplicar estos cambios a otro bundle</h2>
+    <p class="hint">Coge solo los campos de arriba y los escribe en otro archivo limpio. Es lo que hay que
+    hacer para pasar un mod de un build a otro: aquí el archivo queda bien de tamaño, de nombre y sin bandera.</p>
+    <label>Bundle limpio donde aplicarlos (el original de tu build)</label><input type="file" id="rep-file">
+    <label>Buscar los objetos por</label>
+    <select id="rep-match">
+      <option value="pid">Path ID igual (mismo build, incluso de otra plataforma)</option>
+      <option value="name">Por nombre (otro build / otra versión, donde los Path ID cambian)</option>
+    </select>
+    <label><input type="checkbox" id="rep-del"> Copiar también los borrados (si el informe dice que desaparecieron objetos)</label>
+    <label><input type="checkbox" id="rep-size"> Igualar el tamaño en bytes al original</label>
+    <button class="act" id="rep-go">Aplicar los cambios y descargar</button>
+    <div id="rep-out"></div>
+  </div>
+</section>
+
+<!-- CONVERTIR -->
+<section id="s-check">
+  <h2>Chequear: ¿de qué build es y qué mod lleva?</h2>
+  <div class="que">
+    <div><b>Qué hace</b><span>Dice de qué build es el archivo y qué le metieron dentro (antena,
+      aimbot, antena de mano, pared gloo o limpio).</span></div>
+    <div><b>Qué necesitas</b><span>El archivo a revisar. Si además pones el original limpio de tu
+      build, dice si el traslado va directo o por nombre.</span></div>
+    <div><b>Qué sale</b><span>Una ficha con el riesgo y qué se puede hacer. No modifica nada.</span></div>
+  </div>
+  <label>Archivo a revisar</label><input type="file" id="chk-file">
+  <label>Original / referencia (opcional, el limpio de tu build)</label><input type="file" id="chk-ref">
+  <button class="act" id="chk-go">Chequear</button>
+  <div id="chk-out"></div>
+  <details style="margin-top:10px"><summary>Nombres de los assetindexer de Free Fire</summary>
+    <table><tr><th>Build</th><th>Nombre del archivo</th></tr>
+    <tr><td>FF Max · Android</td><td><code>assetindexer.U0jVgfPVdG5YZ2HvIuO5tFkQcCM~3D</code></td></tr>
+    <tr><td>FF Normal (Play Store) · Android</td><td><code>assetindexer.JmRaFcMzOTGGfaDFykNaobjaaSw~3D</code></td></tr>
+    <tr><td>FF Max · iOS</td><td><code>assetindexer.YJ~2FW7EkU5pRkVg51NrKyx4LXid8~3D</code></td></tr>
+    <tr><td>FF Normal · iOS</td><td><code>assetindexer.U6Zffc4YIR3DslNj3cXvYGAqz58~3D</code></td></tr>
+    <tr><td>Paredes gloo</td><td><code>optionalab_weapon_…</code></td></tr>
+    <tr><td>Aspectos de personaje (antena)</td><td><code>optionalab_avatar_…</code></td></tr>
+    </table>
+  </details>
+</section>
+
+<!-- CONVERTIR -->
+<section id="s-cvt">
+  <h2>3 · Convertir un mod a otra plataforma / versión</h2>
+  <p class="hint">El <b>original del destino</b> es el archivo original del build donde lo vas a usar
+  (misma plataforma y misma versión que tu juego). De ahí se copian el nombre y la versión de Unity.</p>
+  <label>Mod (el archivo que quieres llevar)</label><input type="file" id="cvt-mod">
+  <label>Original del destino (tu build)</label><input type="file" id="cvt-tgt">
+  <label><input type="checkbox" id="cvt-index" checked> Igualar el índice de assets al destino (recomendado si viene de otra plataforma)</label>
+  <label><input type="checkbox" id="cvt-size"> Igualar el tamaño en bytes al original del destino</label>
+  <label><input type="checkbox" id="cvt-rename" checked> Ponerle el nombre del original del destino</label>
+  <button class="act" id="cvt-go">Convertir y descargar</button>
+  <div id="cvt-out"></div>
+</section>
+
+<!-- HUESOS -->
+<section id="s-rev">
+  <h2>Traslado al revés (Android → iOS)</h2>
+  <p class="hint">El camino de vuelta: coges un mod de Android y lo pasas a iPhone usando el
+  <b>original de iOS</b> de tu build como molde (de ahí salen el nombre, la versión de Unity y el
+  índice). El contenido del mod se copia tal cual; lo único que cambia es el envase.</p>
+  <p class="hint">Se comprueba solo: el archivo final tiene que abrir <b>sin reparar nada</b> y la
+  antena y los huesos tienen que salir <b>igual que en el mod</b>. Si algo no cuadra, te lo dice en
+  vez de darte un archivo roto. Si te equivocas y pones los archivos cambiados de sitio, los
+  coloca bien él.</p>
+  <label>Mod de Android (el archivo que quieres llevar a iPhone)</label><input type="file" id="rev-mod">
+  <label>Original de iOS (el limpio de tu build de iPhone)</label><input type="file" id="rev-tgt">
+  <label><input type="checkbox" id="rev-index" checked> Igualar el índice de assets al del original de iOS</label>
+  <label><input type="checkbox" id="rev-size" checked> Igualar el tamaño en bytes al original de iOS</label>
+  <label><input type="checkbox" id="rev-rename" checked> Ponerle el nombre del original de iOS</label>
+  <label><input type="checkbox" id="rev-flag"> Volver a ponerle la bandera de cifrado (0x200) que traía tu original de iOS</label>
+  <p class="hint">Esa casilla déjala <b>sin marcar</b>. Solo pruébala si tu iPhone no carga el archivo:
+  con la bandera puesta el juego intenta descifrar algo que está en claro. Si al marcarla el archivo
+  ya no abre, es que tu juego tampoco lo va a leer.</p>
+  <button class="act" id="rev-go">Trasladar a iPhone y descargar</button>
+  <div id="rev-out"></div>
+</section>
+
+<!-- HUESOS -->
+<section id="s-bones">
+  <h2>4 · Huesos / hitbox</h2>
+  <label>Bundle</label><input type="file" id="bn-file">
+  <button class="act" id="bn-go">Cargar huesos</button>
+  <div id="bn-tools" style="display:none;margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
+    <label>Buscar hueso (ej.: head, hand, spine, weapon)</label>
+    <input type="text" id="bn-filter" placeholder="head">
+    <label>Escala rápida para los huesos filtrados</label>
+    <div style="display:flex;gap:8px;align-items:center">
+      <input type="number" id="bn-scale" step="0.05" value="1.5" style="width:120px">
+      <button class="gh" style="margin:0" onclick="applyScale()">Rellenar la escala</button>
+    </div>
+    <p class="hint">Rellenar solo cambia los números en pantalla: para que se guarden, pulsa
+    «Guardar cambios y descargar» abajo del todo.</p>
+  </div>
+  <div id="bn-out"></div>
+</section>
+
+<!-- ANTENA -->
+<section id="s-antena">
+  <h2>5 · Avatares antena (e33) — sin deformar el cuerpo</h2>
+
+  <div class="box">
+    <p><b>Qué hace esto, en simple:</b> el avatar guarda una matriz por hueso
+    (<code>meshData.bindPoses</code>). Si a una de esas matrices le subes el valor
+    <code>e33</code>, se estira solo la parte del cuerpo que cuelga de ese hueso.</p>
+    <p>La antena de verdad se hace tocando <b>UN solo hueso</b>: la matriz 0
+    (<code>bone_Spine1</code>) con un valor bajo, sobre 20. Eso es lo que llevan los
+    archivos que te funcionan.</p>
+    <p class="bad">Si tocas TODAS las matrices se estira el avatar entero: ese es el
+    bug del vídeo, el cuerpo sale deformado. Con la opción por defecto ya no pasa.</p>
+  </div>
+
+  <label>Archivos de avatar (puedes subir varios de golpe)</label>
+  <input type="file" id="an-files" multiple>
+
+  <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
+    <div style="flex:0 0 150px">
+      <label>Fuerza de la antena (e33)</label>
+      <input type="number" id="an-valor" step="1" value="20">
+    </div>
+    <div style="flex:1 1 320px">
+      <label>Atajos de fuerza (se copian al número de la izquierda)</label>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="gh" style="margin:0" onclick="anPreset(10)">Suave · 10</button>
+        <button class="gh" style="margin:0" onclick="anPreset(20)">Normal · 20</button>
+        <button class="gh" style="margin:0" onclick="anPreset(40)">Grande · 40</button>
+        <button class="gh" style="margin:0" onclick="anPreset(80)">Enorme · 80</button>
+      </div>
+    </div>
+  </div>
+
+  <label>Qué matrices tocar</label>
+  <select id="an-modo">
+    <option value="antena" selected>Solo el hueso de la antena (recomendado · no deforma)</option>
+    <option value="huesos">Elegir hueso(s) a mano</option>
+    <option value="uno">Todas las que están en 1 — DEFORMA el cuerpo entero</option>
+    <option value="todas">Forzar todas — DEFORMA el cuerpo entero</option>
+  </select>
+  <p class="hint" id="an-modo-hint">Toca la matriz 0 de cada malla (hombre y mujer). El cuerpo
+  queda igual; lo que se estira es la parte del hueso de la antena.</p>
+
+  <div id="an-huesos-box" style="display:none">
+    <label>Huesos a tocar (nombres separados por coma, o números de matriz)</label>
+    <input type="text" id="an-huesos" placeholder="bone_Head, bone_Neck, 0">
+    <p class="hint">Nombres válidos: los que salen en la pestaña <b>4 · Huesos / hitbox</b>
+    (bone_Head, bone_Neck, bone_Spine, bone_Spine1, bone_Hips…).</p>
+  </div>
+
+  <label style="text-transform:none;font-weight:400;margin-top:10px">
+    <input type="checkbox" id="an-prof"> Escaneo profundo (assetindexer y arrays sin contador)
+  </label>
+  <p class="hint">Déjalo apagado salvo que el archivo salga «sin matrices».</p>
+
+  <p class="hint">Primero <b>Analizar</b>: te dice qué hueso es el de la antena en ese archivo
+  y si ya lleva valor. Luego <b>Aplicar y descargar</b>.</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="act" id="an-scan">Analizar</button>
+    <button class="gh" style="margin:0" id="an-dump">⬇ Descargar dump (.txt / .zip)</button>
+  </div>
+  <div id="an-out"></div>
+
+  <details style="margin-top:16px"><summary>Reglas por archivo (opcional, por nombre)</summary>
+    <p class="hint">Si el nombre del archivo coincide con un patrón, se usa ese valor en vez del
+    general. Ejemplos: <code>*keli*</code> → 40 · <code>optionalab_avatar_5*</code> → 20.
+    Se guardan en este navegador.</p>
+    <div id="an-reglas"></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+      <button class="gh" style="margin:0" onclick="anAddRegla()">+ Añadir regla</button>
+      <button class="gh" style="margin:0" onclick="anVaciarReglas()">✕ Vaciar reglas</button>
+    </div>
+  </details>
+
+  <button class="act" id="an-go">Aplicar y descargar</button>
+  <div id="an-res"></div>
+</section>
+
+<!-- COLORES -->
+<section id="s-colores">
+  <h2>5b · Colores / hologramas — pinta los efectos</h2>
+  <div class="box">
+    <p><b>Qué hace:</b> busca dentro del bundle todos los colores que se pueden cambiar:
+    los de los <b>materiales</b> (la pared gloo, el arma, el efecto) y el <b>color inicial de
+    las partículas</b> (balas mágicas, auras, hologramas, humo…).</p>
+    <p><b>Qué NO hace:</b> no toca formas, ni hitbox, ni huesos, ni texturas. Solo el color.</p>
+    <p class="hint">Si un efecto te sale blanco es porque el color va en la textura o en el
+    gradiente de la partícula; esos casos no se cambian desde aquí.</p>
+  </div>
+
+  <label>Bundle donde están los efectos</label>
+  <input type="file" id="co-file">
+  <button class="act" id="co-scan">Buscar colores</button>
+
+  <div id="co-paleta-box" style="display:none;margin-top:12px">
+    <label>Paleta rápida (pinta todo lo marcado)</label>
+    <div id="co-paleta" style="display:flex;gap:6px;flex-wrap:wrap"></div>
+  </div>
+
+  <div id="co-out"></div>
+  <button class="act" id="co-go" style="display:none">Aplicar colores y descargar</button>
+  <div id="co-res"></div>
+</section>
+
+<!-- EDITAR -->
 <!-- HOLOGRAMAS -->
 <section id="s-holo">
   <h2>Hologramas (arma, ropa y pared)</h2>
@@ -1918,192 +2333,8 @@ td.val input{width:120px;padding:3px;font-size:12px}
 </section>
 
 <!-- ESCANEAR -->
-<section id="s-scan">
-  <h2>Escanear un bundle</h2>
-  <label>Archivo</label>
-  <input type="file" id="scan-file">
-  <button class="act" id="scan-go">Escanear</button>
-  <div id="scan-out"></div>
-</section>
-
-<!-- COMPARAR -->
-<section id="s-cmp">
-  <h2>Comparar original vs modificado</h2>
-  <label>Original (limpio)</label><input type="file" id="cmp-a">
-  <label>Modificado</label><input type="file" id="cmp-b">
-  <button class="act" id="cmp-go">Comparar</button>
-  <div id="cmp-out"></div>
-  <div id="cmp-rep" style="display:none;margin-top:16px;border-top:1px solid var(--line);padding-top:10px">
-    <h2>Aplicar estos cambios a otro bundle</h2>
-    <p class="hint">Coge solo los campos de arriba y los escribe en otro archivo limpio. Es lo que hay que
-    hacer para pasar un mod de un build a otro: aquí el archivo queda bien de tamaño, de nombre y sin bandera.</p>
-    <label>Bundle limpio donde aplicarlos (el original de tu build)</label><input type="file" id="rep-file">
-    <label>Buscar los objetos por</label>
-    <select id="rep-match">
-      <option value="pid">Path ID igual (mismo build, incluso de otra plataforma)</option>
-      <option value="name">Por nombre (otro build / otra versión, donde los Path ID cambian)</option>
-    </select>
-    <label><input type="checkbox" id="rep-del"> Copiar también los borrados (si el informe dice que desaparecieron objetos)</label>
-    <label><input type="checkbox" id="rep-size"> Igualar el tamaño en bytes al original</label>
-    <button class="act" id="rep-go">Aplicar los cambios y descargar</button>
-    <div id="rep-out"></div>
-  </div>
-</section>
-
-<!-- CHEQUEAR -->
-<section id="s-check">
-  <h2>Chequear: ¿de qué build es y qué mod lleva?</h2>
-  <div class="que">
-    <div><b>Qué hace</b><span>Dice de qué build es el archivo y qué le metieron dentro (antena,
-      aimbot, antena de mano, pared gloo o limpio).</span></div>
-    <div><b>Qué necesitas</b><span>El archivo a revisar. Si además pones el original limpio de tu
-      build, dice si el traslado va directo o por nombre.</span></div>
-    <div><b>Qué sale</b><span>Una ficha con el riesgo y qué se puede hacer. No modifica nada.</span></div>
-  </div>
-  <label>Archivo a revisar</label><input type="file" id="chk-file">
-  <label>Original / referencia (opcional, el limpio de tu build)</label><input type="file" id="chk-ref">
-  <button class="act" id="chk-go">Chequear</button>
-  <div id="chk-out"></div>
-  <details style="margin-top:10px"><summary>Nombres de los assetindexer de Free Fire</summary>
-    <table><tr><th>Build</th><th>Nombre del archivo</th></tr>
-    <tr><td>FF Max · Android</td><td><code>assetindexer.U0jVgfPVdG5YZ2HvIuO5tFkQcCM~3D</code></td></tr>
-    <tr><td>FF Normal (Play Store) · Android</td><td><code>assetindexer.JmRaFcMzOTGGfaDFykNaobjaaSw~3D</code></td></tr>
-    <tr><td>FF Max · iOS</td><td><code>assetindexer.YJ~2FW7EkU5pRkVg51NrKyx4LXid8~3D</code></td></tr>
-    <tr><td>FF Normal · iOS</td><td><code>assetindexer.U6Zffc4YIR3DslNj3cXvYGAqz58~3D</code></td></tr>
-    <tr><td>Paredes gloo</td><td><code>optionalab_weapon_…</code></td></tr>
-    <tr><td>Aspectos de personaje (antena)</td><td><code>optionalab_avatar_…</code></td></tr>
-    </table>
-  </details>
-</section>
-
-<!-- CONVERTIR -->
-<section id="s-cvt">
-  <h2>Convertir un mod a otra plataforma / versión</h2>
-  <p class="hint">El <b>original del destino</b> es el archivo original del build donde lo vas a usar
-  (misma plataforma y misma versión que tu juego). De ahí se copian el nombre y la versión de Unity.</p>
-  <label>Mod (el archivo que quieres llevar)</label><input type="file" id="cvt-mod">
-  <label>Original del destino (tu build)</label><input type="file" id="cvt-tgt">
-  <label><input type="checkbox" id="cvt-index" checked> Igualar el índice de assets al destino (recomendado si viene de otra plataforma)</label>
-  <label><input type="checkbox" id="cvt-size"> Igualar el tamaño en bytes al original del destino</label>
-  <label><input type="checkbox" id="cvt-rename" checked> Ponerle el nombre del original del destino</label>
-  <button class="act" id="cvt-go">Convertir y descargar</button>
-  <div id="cvt-out"></div>
-</section>
-
-<!-- TRASLADO AL REVÉS -->
-<section id="s-rev">
-  <h2>Traslado al revés (Android → iOS)</h2>
-  <p class="hint">El camino de vuelta: coges un mod de Android y lo pasas a iPhone usando el
-  <b>original de iOS</b> de tu build como molde (de ahí salen el nombre, la versión de Unity y el
-  índice). El contenido del mod se copia tal cual; lo único que cambia es el envase.</p>
-  <p class="hint">Se comprueba solo: el archivo final tiene que abrir <b>sin reparar nada</b> y la
-  antena y los huesos tienen que salir <b>igual que en el mod</b>. Si algo no cuadra, te lo dice en
-  vez de darte un archivo roto. Si te equivocas y pones los archivos cambiados de sitio, los
-  coloca bien él.</p>
-  <label>Mod de Android (el archivo que quieres llevar a iPhone)</label><input type="file" id="rev-mod">
-  <label>Original de iOS (el limpio de tu build de iPhone)</label><input type="file" id="rev-tgt">
-  <label><input type="checkbox" id="rev-index" checked> Igualar el índice de assets al del original de iOS</label>
-  <label><input type="checkbox" id="rev-size" checked> Igualar el tamaño en bytes al original de iOS</label>
-  <label><input type="checkbox" id="rev-rename" checked> Ponerle el nombre del original de iOS</label>
-  <label><input type="checkbox" id="rev-flag"> Volver a ponerle la bandera de cifrado (0x200) que traía tu original de iOS</label>
-  <p class="hint">Esa casilla déjala <b>sin marcar</b>. Solo pruébala si tu iPhone no carga el archivo:
-  con la bandera puesta el juego intenta descifrar algo que está en claro. Si al marcarla el archivo
-  ya no abre, es que tu juego tampoco lo va a leer.</p>
-  <button class="act" id="rev-go">Trasladar a iPhone y descargar</button>
-  <div id="rev-out"></div>
-</section>
-
-<!-- HUESOS -->
-<section id="s-bones">
-  <h2>Huesos / hitbox</h2>
-  <label>Bundle</label><input type="file" id="bn-file">
-  <button class="act" id="bn-go">Cargar huesos</button>
-  <div id="bn-tools" style="display:none;margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
-    <label>Buscar hueso (ej.: head, hand, spine, weapon)</label>
-    <input type="text" id="bn-filter" placeholder="head">
-    <label>Escala rápida para los huesos filtrados</label>
-    <div style="display:flex;gap:8px;align-items:center">
-      <input type="number" id="bn-scale" step="0.05" value="1.5" style="width:120px">
-      <button class="gh" style="margin:0" onclick="applyScale()">Rellenar la escala</button>
-    </div>
-    <p class="hint">Rellenar solo cambia los números en pantalla: para que se guarden, pulsa
-    «Guardar cambios y descargar» abajo del todo.</p>
-  </div>
-  <div id="bn-out"></div>
-</section>
-
-<!-- ANTENA -->
-<section id="s-antena">
-  <h2>Avatares antena (e33)</h2>
-  <p class="hint">Sube los bundles de avatar (los <code>optionalab_avatar_…</code> o los
-  <code>assetindexer…</code>) y les pone <b>e33 = 100</b> en las matrices de
-  <code>meshData.bindPoses</code>. Ese es el efecto antena. No toca geometría, ni texturas, ni el
-  índice: el archivo queda con su nombre y el juego lo carga igual.</p>
-
-  <label>Archivos de avatar (puedes subir varios de golpe)</label>
-  <input type="file" id="an-files" multiple>
-
-  <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-end">
-    <div style="flex:0 0 130px">
-      <label>Valor de e33</label>
-      <input type="number" id="an-valor" step="0.5" value="100">
-    </div>
-    <div style="flex:1 1 260px">
-      <label>Qué matrices tocar</label>
-      <select id="an-modo">
-        <option value="uno">Solo las que están en 1 (receta original)</option>
-        <option value="todas">Forzar todas las del array (archivo ya tocado)</option>
-      </select>
-    </div>
-  </div>
-
-  <label>Método</label>
-  <select id="an-metodo">
-    <option value="seguro" selected>Seguro: solo las matrices reales del avatar (recomendado)</option>
-    <option value="barrido">Barrido: como antes, busca matrices por todo el archivo</option>
-  </select>
-  <p class="hint">El modo seguro abre el avatar y cambia solo los <code>bindPoses</code> de las
-  mallas (46 del cuerpo masculino + 40 del femenino en un assetindexer): nada más.
-  El barrido toca también otras matrices y suele cambiar el archivo mucho más.</p>
-
-  <label style="text-transform:none;font-weight:400;margin-top:10px">
-    <input type="checkbox" id="an-prof"> Escaneo profundo (assetindexer y arrays sin contador)
-  </label>
-  <p class="hint">Valor recomendado: <b>20</b> (disimulado) a <b>100</b>. Las antenas antiguas
-  traían <b>e33 = 3000</b>: se nota muchísimo y es lo que más canta. Aquí solo se tocan las
-  matrices de <code>bindPoses</code>, nada de colisionadores ni animaciones: es la versión
-  mínima de la antena. Si quieres saber qué trae un avatar antiguo antes de aplicarlo, pásalo por
-  <b>Comparar → Chequear</b> y te dice el valor que lleva dentro.</p>
-  <p class="hint">Déjalo apagado salvo que el archivo salga «sin matrices». El modo profundo barre el
-  contenido a lo bruto: saca más tandas, pero puede colar matrices que no son <code>bindPoses</code>.
-  Es el plan B para los <code>assetindexer</code> que no traen la cuenta delante del array.</p>
-
-  <p class="hint">Primero <b>Analizar</b>: te dice qué trae cada archivo, si viene comprimido o cifrado,
-  cuántas matrices tiene y en qué estado. Luego <b>Aplicar y descargar</b>.</p>
-  <div style="display:flex;gap:8px;flex-wrap:wrap">
-    <button class="act" id="an-scan">Analizar</button>
-    <button class="gh" style="margin:0" id="an-dump">⬇ Descargar dump (.txt / .zip)</button>
-  </div>
-  <div id="an-out"></div>
-
-  <details style="margin-top:16px" open><summary>Reglas por archivo (se aplican solas)</summary>
-    <p class="hint">Si el nombre del archivo coincide con un patrón, se usa ese valor en vez del
-    general. Ejemplos: <code>*keli*</code> → 60 · <code>optionalab_avatar_5*</code> → 100 ·
-    <code>assetindexer*</code> → 150 + profundo. Se guardan en este navegador.</p>
-    <div id="an-reglas"></div>
-    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
-      <button class="gh" style="margin:0" onclick="anAddRegla()">+ Añadir regla</button>
-      <button class="gh" style="margin:0" onclick="anVaciarReglas()">✕ Vaciar reglas</button>
-    </div>
-  </details>
-
-  <button class="act" id="an-go">Aplicar y descargar</button>
-  <div id="an-res"></div>
-</section>
-
-<!-- EDITAR -->
 <section id="s-edit">
-  <h2>Editar valores · aplicar reglas</h2>
+  <h2>6 · Editar valores · aplicar reglas</h2>
   <p class="hint">Las reglas de la última comparación se cargan aquí solas: no hay que escribir nada a mano.
   Cambia el valor que quieras, desmarca lo que no quieras aplicar y dale al botón.</p>
 
@@ -2182,7 +2413,6 @@ function irTab(name){
   window.scrollTo({top:0,behavior:'smooth'});
 }
 function fmt(k,v,cls){ return `<div><b>${k}</b></div><div class="${cls||''}">${v}</div>`; }
-// Lee la respuesta aunque el servidor devuelva HTML (antes salía 'Unexpected token <')
 async function leerJson(r){
   const t = await r.text();
   try{ return JSON.parse(t); }
@@ -2264,7 +2494,7 @@ $('#cmp-go').onclick = async ()=>{
   const fd=new FormData(); fd.append('a',a); fd.append('b',b);
   try{
     const r=await fetch('/api/compare',{method:'POST',body:hdrsForm(fd),headers:headers()});
-    const j=await leerJson(r);
+    const j=await r.json();
     if(j.error){ $('#cmp-out').innerHTML=`<pre class="bad">${esc(j.error)}</pre>`; $('#cmp-rep').style.display='none'; return; }
     lastCmp=j;
     edSetReglas(j);
@@ -2274,9 +2504,11 @@ $('#cmp-go').onclick = async ()=>{
       ${fmt('Objetos borrados en el mod', j.borrados.length + (j.borrados.length? ' <span class="bad">(el mod los quita)</span>':''))}
       ${fmt('Objetos nuevos en el mod', j.agregados.length)}
       ${fmt('Cambios en el índice', (j.indice||[]).length)}</div>`;
-    if(j.truncado) h += `<div class="box">⚠️ Hay muchísimos cambios (archivos grandes): la tabla
-      muestra los primeros y el informe ocupa menos. Los cambios que se aplican siguen siendo los
-      que ves.</div>`;
+    if((j.resumen_mod||[]).length){
+      h += '<div class="box"><b>Qué es este mod, en claro:</b><ul style="margin:8px 0 0 18px">';
+      j.resumen_mod.forEach(x=>{ h += `<li>${esc(x)}</li>`; });
+      h += '</ul></div>';
+    }
     h += `<div class="box">✅ ${(j.reglas||[]).length} regla(s) generadas y ya cargadas en
       <b>Editar valores</b>: ahí puedes retocar los valores y aplicarlas a cualquier archivo sin
       escribirlas a mano. <button class="gh" style="margin:6px 0 0" onclick="irTab('edit')">Ir a Editar valores →</button></div>`;
@@ -2293,8 +2525,29 @@ $('#cmp-go').onclick = async ()=>{
       j.agregados.forEach(o=> h+=`<tr><td>${o.pid}</td><td>${esc(o.type)}</td><td>${esc(o.name||'')}</td></tr>`);
       h += '</table></details>';
     }
+    if((j.cambios||[]).length){
+      h += `<details open><summary>Cambios campo por campo (${j.cambios.length}) — con la zona</summary>
+        <div style="display:flex;gap:8px;align-items:center;margin:6px 0">
+          <input id="cmp-filtro" placeholder="filtrar: head, cuello, scale, pecho…" style="flex:1">
+        </div>
+        <table id="cmp-tabla"><tr><th>Path ID</th><th>Zona</th><th>Hueso</th><th>Campo</th><th>Antes</th><th>Después</th></tr>`;
+      j.cambios.forEach(c=>{
+        const z = c.zona ? `<span class="ok">${esc(c.zona)}</span>` : '';
+        h += `<tr data-txt="${esc(((c.hueso||'')+' '+(c.zona||'')+' '+c.path).toLowerCase())}">
+          <td>${c.pid}</td><td>${z}</td><td>${esc(c.hueso||'')}</td>
+          <td>${esc(c.path)}</td><td>${esc(c.a)}</td><td>${esc(c.b)}</td></tr>`;
+      });
+      h += '</table></details>';
+    }
     h += '<pre>'+esc(j.informe)+'</pre>';
     $('#cmp-out').innerHTML=h;
+    const f = $('#cmp-filtro');
+    if(f) f.oninput = ()=>{
+      const q = f.value.toLowerCase().trim();
+      document.querySelectorAll('#cmp-tabla tr[data-txt]').forEach(tr=>{
+        tr.style.display = (!q || tr.dataset.txt.includes(q)) ? '' : 'none';
+      });
+    };
     $('#cmp-rep').style.display='block';
   }catch(e){ $('#cmp-out').innerHTML='<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
@@ -2489,6 +2742,13 @@ $('#cvt-go').onclick = async ()=>{
   }catch(e){ $('#cvt-out').innerHTML='<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
 };
+async function reDL(url,name){
+  const r=await fetch(url,{headers:headers()});
+  if(!r.ok){ alert('el archivo ya no está disponible, vuelve a convertir'); return; }
+  const o=await saveBlob(r,name);
+  alert('Descargado: '+o.name+' ('+o.size+' bytes)');
+}
+
 // ---------- traslado al revés (Android → iOS)
 $('#rev-go').onclick = async ()=>{
   const m=$('#rev-mod').files[0], t=$('#rev-tgt').files[0];
@@ -2876,8 +3136,9 @@ function anPintarReglas(){
     h += `<tr><td><input data-i="${i}" data-k="patron" value="${esc(r.patron||'')}" placeholder="*keli*"></td>
       <td><input data-i="${i}" data-k="valor" value="${esc(r.valor===undefined||r.valor===null?'':r.valor)}" style="width:90px"></td>
       <td><select data-i="${i}" data-k="modo">
-        <option value="uno"${r.modo==='todas'?'':' selected'}>solo 1</option>
-        <option value="todas"${r.modo==='todas'?' selected':''}>todas</option></select></td>
+        <option value="antena"${(!r.modo||r.modo==='antena')?' selected':''}>antena</option>
+        <option value="uno"${r.modo==='uno'?' selected':''}>todas las de 1</option>
+        <option value="todas"${r.modo==='todas'?' selected':''}>forzar todas</option></select></td>
       <td><select data-i="${i}" data-k="profundo">
         <option value="auto"${pf==='auto'?' selected':''}>auto</option>
         <option value="si"${pf==='si'?' selected':''}>sí</option>
@@ -2898,13 +3159,27 @@ function anPintarReglas(){
     };
   });
 }
-function anAddRegla(){ anReglas.push({patron:'', valor:'100', modo:'uno'}); anGuardarReglas(); anPintarReglas(); }
+function anAddRegla(){ anReglas.push({patron:'', valor:'20', modo:'antena'}); anGuardarReglas(); anPintarReglas(); }
 function anBorrarRegla(i){ anReglas.splice(i,1); anGuardarReglas(); anPintarReglas(); }
 function anVaciarReglas(){
   if(!confirm('¿Vaciar las reglas de antena guardadas en este navegador?')) return;
   anReglas = []; anGuardarReglas(); anPintarReglas();
 }
 function anProfundo(){ const c = $('#an-prof'); return !!(c && c.checked); }
+function anPreset(v){ const i=$('#an-valor'); if(i) i.value = v; }
+function anModo(){
+  const m = ($('#an-modo').value||'antena');
+  const box = $('#an-huesos-box'); if(box) box.style.display = (m==='huesos')?'block':'none';
+  const h = $('#an-modo-hint');
+  if(h){
+    if(m==='antena') h.textContent = 'Toca la matriz 0 de cada malla (hombre y mujer). El cuerpo queda igual; se estira solo la parte del hueso de la antena.';
+    else if(m==='huesos') h.textContent = 'Toca solo los huesos que escribas abajo. Útil para probar: por ejemplo bone_Head solo.';
+    else if(m==='uno') h.textContent = 'OJO: toca 46 + 40 matrices. El avatar entero se estira: es el bug del vídeo.';
+    else h.textContent = 'OJO: fuerza todas las matrices del array. El avatar entero se estira.';
+  }
+}
+function anHuesosSel(){ const i=$('#an-huesos'); return i ? i.value : ''; }
+if($('#an-modo')){ $('#an-modo').onchange = anModo; anModo(); }
 function anPerfil(){
   return {por_defecto:{valor:$('#an-valor').value, modo:$('#an-modo').value},
           reglas: anReglas.filter(r=>(r.patron||'').trim())};
@@ -2969,10 +3244,17 @@ $('#an-scan').onclick = async ()=>{
         h += '<p class="hint">Sin arrays de matrices reconocibles.</p></details>';
         return;
       }
-      h += `<table><tr><th>Path ID</th><th>Archivo</th><th>Offset</th><th>Matrices</th><th>e33 (valores)</th><th>Origen</th></tr>`;
+      h += `<table><tr><th>Path ID</th><th>Malla</th><th>Matrices</th><th>Hueso de la antena (matriz 0)</th><th>Ya tocado</th><th>e33 (valores)</th></tr>`;
       a.mallas.forEach(m=>{
-        h += `<tr><td>${m.path_id}</td><td>${esc(m.archivo||'')}</td><td>${m.offset}</td>
-          <td>${m.matrices}</td><td>${m.e33_valores.join(', ')}</td><td>${esc(m.modo||'')}</td></tr>`;
+        const ha = m.hueso_antena||{};
+        const toc = (m.tocado||[]).length
+          ? m.tocado.slice(0,6).map(t=>`${t.name||('matriz '+t.i)} = ${t.v}`).join('<br>')
+            + ((m.tocado.length>6)?`<br>… +${m.tocado.length-6}`:'')
+          : '<span class="ok">limpio</span>';
+        h += `<tr><td>${m.path_id}</td><td>${esc(m.archivo||'')}</td>
+          <td>${m.matrices}</td>
+          <td>${esc(ha.name||'?')}${ha.zona?` <span class="hint">· ${esc(ha.zona)}</span>`:''}</td>
+          <td>${toc}</td><td>${m.e33_valores.join(', ')}</td></tr>`;
       });
       h += '</table></details>';
     });
@@ -3025,7 +3307,7 @@ $('#an-go').onclick = async ()=>{
   fl.forEach(f=>fd.append('file', f));
   fd.append('valor', v);
   fd.append('modo', $('#an-modo').value);
-  fd.append('metodo', $('#an-metodo') ? $('#an-metodo').value : 'seguro');
+  if($('#an-modo').value==='huesos') fd.append('huesos', anHuesosSel());
   if(anProfundo()) fd.append('profundo','1');
   fd.append('perfil', JSON.stringify(anPerfil()));
   try{
@@ -3042,6 +3324,115 @@ $('#an-go').onclick = async ()=>{
       El nombre no cambia: si el bundle se llama distinto al que espera tu build, no se carga.</p>`;
     $('#an-res').innerHTML = h;
   }catch(e){ $('#an-res').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+// ---------- colores / hologramas
+let coData = null;
+function coFilas(){
+  return [...document.querySelectorAll('#co-tabla tr[data-i]')];
+}
+function coPintarPaleta(pal){
+  const box = $('#co-paleta'); if(!box) return;
+  const nombres = {rojo:'Rojo',sangre:'Sangre',naranja:'Naranja',dorado:'Dorado',amarillo:'Amarillo',
+    lima:'Lima',verde:'Verde',cyan:'Cyan',celeste:'Celeste',azul:'Azul',violeta:'Violeta',
+    morado:'Morado',rosa:'Rosa',blanco:'Blanco',hielo:'Hielo',negro:'Negro'};
+  box.innerHTML = Object.keys(pal||{}).map(k=>
+    `<button class="gh" style="margin:0;display:flex;align-items:center;gap:6px" onclick="coAplicarPaleta('${pal[k]}')">
+      <span style="display:inline-block;width:16px;height:16px;border-radius:4px;background:${pal[k]};border:1px solid #0004"></span>
+      ${nombres[k]||k}</button>`).join('');
+}
+function coAplicarPaleta(hex){
+  const q = ($('#co-filtro')?.value||'').toLowerCase().trim();
+  let n = 0;
+  coFilas().forEach(tr=>{
+    if(q && !(tr.dataset.txt||'').includes(q)) return;
+    const chk = tr.querySelector('input[type=checkbox]');
+    if(chk && !chk.checked) return;
+    const col = tr.querySelector('input[type=color]');
+    if(col){ col.value = hex; n++; }
+    const val = tr.querySelector('.co-hex');
+    if(val) val.textContent = hex;
+  });
+  if(!n) alert('No hay colores marcados que pintar. Marca las casillas primero.');
+}
+
+$('#co-scan').onclick = async ()=>{
+  const f = $('#co-file').files[0];
+  if(!f) return alert('Elige el bundle');
+  const btn = $('#co-scan'); busy(btn,true,'Buscando colores…');
+  const fd = new FormData(); fd.append('file', f);
+  try{
+    const r = await fetch('/api/colores/scan',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j = await r.json();
+    if(j.error){ $('#co-out').innerHTML = `<pre class="bad">${esc(j.error)}</pre>`; return; }
+    coData = j;
+    if(!j.colores.length){
+      $('#co-out').innerHTML = `<pre class="bad">Este bundle no trae colores editables (materiales ni partículas). Suele pasar con los assetindexer de avatar.</pre>`;
+      $('#co-go').style.display='none';
+      return;
+    }
+    let h = `<div class="kv">${fmt('Colores encontrados', j.colores.length)}
+      ${fmt('Materiales', j.materiales)}${fmt('Partículas', j.particulas)}
+      ${fmt('Objetos', j.objetos)}</div>
+      <div style="display:flex;gap:8px;align-items:center;margin:8px 0">
+        <input id="co-filtro" placeholder="filtrar por nombre: gloo, bala, VFX_IceWall…" style="flex:1">
+        <button class="gh" style="margin:0" onclick="coFilas().forEach(t=>{const c=t.querySelector('input[type=checkbox]');if(c)c.checked=true;})">Marcar todos</button>
+        <button class="gh" style="margin:0" onclick="coFilas().forEach(t=>{const c=t.querySelector('input[type=checkbox]');if(c)c.checked=false;})">Desmarcar</button>
+      </div>
+      <table id="co-tabla"><tr><th>✓</th><th>Color</th><th>Dónde</th><th>Qué</th><th>Tipo</th></tr>`;
+    j.colores.forEach((c,i)=>{
+      const et = (c.etiqueta||'').replace(/</g,'&lt;');
+      h += `<tr data-i="${i}" data-txt="${(et).toLowerCase()}">
+        <td><input type="checkbox" ${i<3?'checked':''}></td>
+        <td><input type="color" value="${c.hex}" data-i="${i}"> <span class="co-hex">${c.hex}</span></td>
+        <td>${esc(c.nombre||'')}</td><td>${esc(c.campo||'')}</td><td>${esc(c.tipo)}</td></tr>`;
+    });
+    h += '</table><p class="hint">Marca solo lo que quieras cambiar. Si pintas todo, el efecto entero cambia de color.</p>';
+    $('#co-out').innerHTML = h;
+    coPintarPaleta(j.paleta||{});
+    $('#co-paleta-box').style.display='block';
+    $('#co-go').style.display='inline-block';
+    $('#co-filtro').oninput = ()=>{};
+    coFilas().forEach(tr=>{
+      const col = tr.querySelector('input[type=color]');
+      if(col) col.oninput = ()=>{ tr.querySelector('.co-hex').textContent = col.value; };
+    });
+  }catch(e){ $('#co-out').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+$('#co-go').onclick = async ()=>{
+  const f = $('#co-file').files[0];
+  if(!f || !coData) return alert('Primero busca los colores');
+  const cambios = [];
+  coFilas().forEach(tr=>{
+    const chk = tr.querySelector('input[type=checkbox]');
+    if(!chk || !chk.checked) return;
+    const col = tr.querySelector('input[type=color]');
+    const i = +tr.dataset.i;
+    const c = coData.colores[i];
+    if(!c || !col) return;
+    if(col.value.toUpperCase() === (c.hex||'').toUpperCase()) return;
+    cambios.push({pid:c.pid, tipo:c.tipo, campo:c.campo, hex:col.value});
+  });
+  if(!cambios.length) return alert('No cambiaste ningún color respecto al original');
+  const btn = $('#co-go'); busy(btn,true,'Aplicando…');
+  const fd = new FormData(); fd.append('file', f);
+  fd.append('cambios', JSON.stringify(cambios));
+  try{
+    const r = await fetch('/api/colores/apply',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const tipo = r.headers.get('Content-Type')||'';
+    if(!r.ok || tipo.includes('application/json')){
+      const j = await r.json().catch(()=>({}));
+      $('#co-res').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo aplicar')}</pre>`;
+      return;
+    }
+    const o = await saveBlob(r, f.name);
+    $('#co-res').innerHTML = `<pre class="ok">Listo: ${esc(o.name)} (${o.size} bytes)
+${cambios.length} color(es) cambiados</pre>
+      <p class="hint">Guarda el original antes de sustituirlo en el juego.</p>`;
+  }catch(e){ $('#co-res').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
 };
 

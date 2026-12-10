@@ -83,6 +83,134 @@ def strip_encrypt_flag(buf: bytes) -> bytes:
     return buf
 
 
+def _cstr(txt: str) -> bytes:
+    return txt.encode("utf-8", "replace") + b"\x00"
+
+
+def _legible(n: int) -> str:
+    """1536000 -> '1,5 MB' (para los mensajes)."""
+    try:
+        n = int(n)
+    except Exception:  # noqa: BLE001
+        return str(n)
+    if n >= 1024 * 1024:
+        return ("%.1f MB" % (n / 1024 / 1024)).replace(".", ",")
+    if n >= 1024:
+        return "%d KB" % (n // 1024)
+    return "%d bytes" % n
+
+
+def empaquetar(cuerpo: bytes, unity_version: str = "5.x.x",
+               unity_revision: str = "2022.3.47f1",
+               nombre: str = "CAB-00000000000000000000000000000000",
+               bloque: int = 131072) -> bytes:
+    """Envuelve un cuerpo ya descomprimido en un UnityFS limpio (bloques LZ4HC).
+
+    Se usa para rescatar archivos cuyo contenido está entero pero cuyo contenedor
+    está roto (índice perdido, compresión mal etiquetada, relleno de ceros...).
+    """
+    import lz4.block as _lz4
+
+    trozos = [cuerpo[i:i + bloque] for i in range(0, len(cuerpo), bloque)] or [b""]
+    comps = [_lz4.compress(t, store_size=False, mode="high_compression") for t in trozos]
+
+    info = b"\x00" * 16
+    info += len(trozos).to_bytes(4, "big")
+    for t, c in zip(trozos, comps):
+        info += (len(t).to_bytes(4, "big") + len(c).to_bytes(4, "big")
+                 + (3).to_bytes(2, "big"))          # 3 = LZ4HC
+    info += (1).to_bytes(4, "big")                    # un solo nodo
+    info += ((0).to_bytes(8, "big", signed=True)
+             + len(cuerpo).to_bytes(8, "big", signed=True)
+             + (4).to_bytes(4, "big") + _cstr(nombre))
+
+    cab = (b"UnityFS\x00" + (8).to_bytes(4, "big") + _cstr(unity_version)
+           + _cstr(unity_revision))
+    cab += (0).to_bytes(8, "big", signed=True)     # tamaño: se rellena abajo
+    cab += (len(info).to_bytes(4, "big")           # tamaño comprimido del índice
+            + len(info).to_bytes(4, "big")         # tamaño real del índice
+            + (0x40).to_bytes(4, "big"))           # índice sin comprimir; los bloques llevan LZ4HC
+    cab += b"\x00" * ((-len(cab)) % 16)            # versión 8: índice alineado a 16
+    total = len(cab) + len(info) + sum(len(c) for c in comps)
+    cab = cab[:30] + total.to_bytes(8, "big", signed=True) + cab[38:]
+    return cab + info + b"".join(comps)
+
+
+def _nombre_cab(cuerpo: bytes) -> str:
+    """Saca el nombre 'CAB-...' de dentro del cuerpo (para no inventarlo)."""
+    i = cuerpo.find(b"CAB-")
+    if i < 0:
+        return "CAB-00000000000000000000000000000000"
+    j = i
+    while j < len(cuerpo) and 32 <= cuerpo[j] < 127 and j - i < 48:
+        if cuerpo[j:j + 1] == b"/":            # el nombre acaba donde empieza la ruta
+            break
+        j += 1
+    return cuerpo[i:j].decode("ascii", "replace")
+
+
+def desenvolver_lzma(raw: bytes):
+    """Rescata bundles cuyo contenido va en un flujo LZMA suelto.
+
+    Caso real: un mod trae la cabecera UnityFS diciendo «bloques LZ4», pero detrás
+    no hay índice ni bloques: hay un LZMA en crudo con TODO el contenido, terminado
+    correctamente, y luego 1,5 MB de ceros hasta igualar el tamaño del original.
+    Ningún lector lo abre así (ni ExaGear ni UnityPy: «decompression failed»), pero
+    el contenido está entero: se descomprime y se vuelve a empaquetar limpio.
+
+    Devuelve (bytes_nuevos, datos) o None.
+    """
+    import lzma
+
+    h = read_header(raw)
+    if not h:
+        return None
+    candidatos = [h["header_end"]]
+    alin = (h["header_end"] + 15) // 16 * 16
+    if alin != h["header_end"]:
+        candidatos.append(alin)
+
+    for off in candidatos:
+        if off >= len(raw) or raw[off] != 0x5D:      # 0x5D = propiedades LZMA típicas
+            continue
+        props = raw[off]
+        declarado = int.from_bytes(raw[off + 1:off + 5], "big")
+        lc = props % 9
+        resto = props // 9
+        lp, pb = resto % 5, resto // 5
+        if lc > 4 or lp > 4 or pb > 4:
+            continue
+        # el tamaño de diccionario que anuncia la cabecera miente a menudo
+        # (pone 32 KB y el flujo necesita varios MB): se prueban de menor a mayor
+        tamanos = [declarado] + [n for n in (1 << k for k in range(12, 28))
+                                 if n != declarado]
+        for dict_size in tamanos:
+            filtros = [{"id": lzma.FILTER_LZMA1, "dict_size": dict_size,
+                        "lc": lc, "lp": lp, "pb": pb}]
+            try:
+                d = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=filtros)
+                cuerpo = d.decompress(raw[off + 5:])
+            except Exception:  # noqa: BLE001
+                continue
+            if not d.eof or len(cuerpo) < 1024:
+                continue                          # el flujo no está completo
+            nombre = _nombre_cab(cuerpo)
+            nuevo = empaquetar(cuerpo, h["unity_version"], h["unity_revision"], nombre)
+            env, n, _err = _try_load(nuevo)
+            if env is None or n == 0:
+                continue
+            usado = len(raw[off + 5:]) - len(d.unused_data)
+            return nuevo, {
+                "objetos": n,
+                "cuerpo": len(cuerpo),
+                "comprimido": usado,
+                "relleno": len(d.unused_data),
+                "nombre": nombre,
+                "offset": off,
+            }
+    return None
+
+
 def crypto_sigs(buf: bytes):
     """Saca (key_sig, data_sig) del bloque que precede a la info de bloques."""
     h = read_header(buf)
@@ -126,6 +254,14 @@ def diagnostico(raw: bytes) -> dict:
         avisos.append(f"Trae activada la bandera de cifrado (flags 0x{h['flags']:X}). "
                       f"Si el contenido está en claro, el juego intenta descifrarlo, "
                       f"falla y descarta el bundle sin avisar: el mod 'no hace nada'.")
+    hdr = h["header_end"]
+    comp = h["flags"] & 0x3F
+    if (comp != 1 and raw[hdr:hdr + 1] == b"\x5d"
+            and raw[-4096:].count(0) > 4000):
+        avisos.append("El contenido de dentro está metido en un flujo LZMA suelto, con la "
+                      "tabla de bloques perdida y relleno de ceros al final: ningún lector "
+                      "lo abre así. El contenido está entero, dale a «Arreglar» y te lo "
+                      "devuelve reempaquetado y usable.")
     return {"ok": True, "declarado": decl, "real": real, "sobran": sobran, "faltan": faltan,
             "flags": h["flags"], "bandera_cifrado": bool(h["flags"] & UNITYCN_FLAG),
             "avisos": avisos}
@@ -222,6 +358,24 @@ def open_bundle(path: str, key: str = "", name: str = "") -> Opened:
                                      "ok": True, "objetos": n, "error": ""})
         return Opened(env, info, path, name)
 
+    # ¿el contenido va en un LZMA suelto con el índice perdido?
+    res_lz = desenvolver_lzma(raw)
+    if res_lz:
+        dt, datos = res_lz
+        info["reparado"] = True
+        info["reparacion"] = "contenido LZMA reempaquetado (%d objetos)" % datos["objetos"]
+        info["note"] = (
+            "Este archivo traía TODO su contenido dentro de un flujo LZMA, con la tabla "
+            "de bloques perdida y %s de relleno de ceros al final: por eso no lo abría "
+            "ningún lector. Le he sacado el contenido y le he hecho un contenedor nuevo: "
+            "abre con %d objetos. El botón «Arreglar» te da el archivo listo."
+            % (_legible(datos["relleno"]), datos["objetos"]))
+        info["reparaciones"].append({"intento": "contenido LZMA reempaquetado",
+                                     "ok": True, "objetos": datos["objetos"], "error": ""})
+        env, n, err = _try_load(dt)
+        if env is not None and n > 0:
+            return Opened(env, info, path, name)
+
     if key:
         UnityPy.set_assetbundle_decrypt_key(key)
         try:
@@ -277,6 +431,16 @@ def reparar_bytes(raw: bytes):
     data = fix_size(data)
     env, n, err = _try_load(data)
     if env is None or n == 0:
+        # ¿contenido entero metido en un LZMA suelto con el índice perdido?
+        res_lz = desenvolver_lzma(raw)
+        if res_lz:
+            dt, datos = res_lz
+            log[:] = [x for x in log if "parece de verdad" not in x]
+            log.append("el contenido venía dentro de un flujo LZMA con la tabla de bloques "
+                       "perdida y %s de ceros al final: sacado y reempaquetado en un "
+                       "contenedor nuevo" % _legible(datos["relleno"]))
+            log.append("comprobado: abre y tiene %d objetos" % datos["objetos"])
+            return dt, log, datos["objetos"]
         # último recurso: rehacer el contenedor (datos desplazados por el escritor)
         rec = None
         try:
@@ -358,9 +522,17 @@ def flat(v, p="", out=None, max_list=600):
 
 
 def short(v, n=200):
-    if isinstance(v, (bytes, bytearray)):
-        return v.hex()[:n * 2] + ("…" if len(v) > n else "")
-    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str)
+    """Texto corto y seguro para la tabla: nunca revienta con bytes ni objetos raros."""
+    if isinstance(v, str):
+        s = v
+    elif isinstance(v, (bytes, bytearray)):
+        s = "<%d bytes>" % len(v)
+    else:
+        try:
+            s = json.dumps(v, ensure_ascii=False, default=str)
+        except Exception:  # noqa: BLE001
+            s = str(v)
+    s = s.encode("utf-8", "replace").decode("utf-8")   # fuera surrogates sueltos
     return s if len(s) <= n else s[:n] + "…"
 
 
@@ -468,39 +640,26 @@ def _categoria(path):
     return "campo"
 
 
-def compare_envs(env_a, env_b, max_cambios=8000, max_listas=800):
-    """Diferencias completas: campos cambiados, objetos borrados y objetos nuevos.
-
-    Con bundles grandes (paredes de 2500 objetos) la lista se corta para que la
-    web pueda devolver el resultado en vez de quedarse sin memoria o sin tiempo.
-    """
+def compare_envs(env_a, env_b):
+    """Diferencias completas: campos cambiados, objetos borrados y objetos nuevos."""
     A = {str(o.path_id): (o, tt) for o, tt in iter_objects(env_a) if tt is not None}
     B = {str(o.path_id): (o, tt) for o, tt in iter_objects(env_b) if tt is not None}
     cambios = []
     for pid in sorted(set(A) & set(B), key=str):
-        if len(cambios) >= max_cambios:
-            break
         oa_, ta = A[pid]
         tb = B[pid][1]
         nm = ta.get("m_Name") or obj_name(oa_, ta)
-        for ch in deep_diff(ta, tb, limit=max_cambios - len(cambios)):
+        for ch in deep_diff(ta, tb):
             cambios.append({"pid": pid, "name": nm, "type": oa_.type.name,
                             "path": ch["path"], "a": ch["a"], "b": ch["b"],
                             "categoria": _categoria(ch["path"])})
-            if len(cambios) >= max_cambios:
-                break
-    solo_a = sorted(set(A) - set(B), key=str)
-    solo_b = sorted(set(B) - set(A), key=str)
-    borrados = [resumen_objeto(*A[p]) for p in solo_a[:max_listas]]
-    agregados = [resumen_objeto(*B[p]) for p in solo_b[:max_listas]]
+    borrados = [resumen_objeto(*A[p]) for p in sorted(set(A) - set(B), key=str)]
+    agregados = [resumen_objeto(*B[p]) for p in sorted(set(B) - set(A), key=str)]
     indice = [c for c in cambios if c["categoria"] == "indice"]
     return {"cambios": cambios, "borrados": borrados, "agregados": agregados,
             "indice": indice, "objetos_cambiados": sorted({c["pid"] for c in cambios}, key=str),
             "solo_original": borrados, "solo_mod": agregados,
-            "objetos_a": len(A), "objetos_b": len(B),
-            "truncado": len(cambios) >= max_cambios or len(solo_a) > max_listas
-                        or len(solo_b) > max_listas,
-            "total_borrados": len(solo_a), "total_agregados": len(solo_b)}
+            "objetos_a": len(A), "objetos_b": len(B)}
 
 
 def apply_rules(env, rules, log=None, match="pid"):
@@ -658,45 +817,13 @@ def bone_list(env):
 # --------------------------------------------------------------------------
 # guardar
 # --------------------------------------------------------------------------
-def save_bundle(env, packer="original", objetos_esperados: int | None = None):
-    """Empaqueta y COMPRUEBA que el resultado se abre de verdad, sin repararlo.
-
-    UnityPy guarda con `packer="original"` reutilizando el trozo original, y en
-    algunos bundles eso produce un archivo que solo se abre si antes lo reparas
-    (el juego no repara nada: se lo come y falla). Aquí se prueba el resultado
-    tal cual y, si no abre, se reempaqueta limpio. Devuelve los bytes buenos.
-    """
-    orden = []
-    for pk in (packer, "lz4", "none"):
-        if pk and pk not in orden:
-            orden.append(pk)
-    primero = None
-    cargable = None
-    for pk in orden:
-        try:
-            with silencio():
-                try:
-                    out = env.file.save(packer=pk)
-                except Exception:  # noqa: BLE001
-                    out = env.file.save()
-            out = fix_size(strip_encrypt_flag(out))
-        except Exception:  # noqa: BLE001
-            continue
-        if primero is None:
-            primero = out
-        chk, n, _ = _try_load(out)
-        if chk is None or n == 0:
-            continue
-        if cargable is None:
-            cargable = out
-        if objetos_esperados is None or n == objetos_esperados:
-            return out
-    if cargable is not None:
-        return cargable
-    if primero is not None:
-        return primero
+def save_bundle(env, packer="original"):
     with silencio():
-        return fix_size(strip_encrypt_flag(env.file.save()))
+        try:
+            out = env.file.save(packer=packer)
+        except Exception:
+            out = env.file.save()
+    return fix_size(strip_encrypt_flag(out))
 
 
 def force_header_from(out: bytes, target_buf: bytes):
