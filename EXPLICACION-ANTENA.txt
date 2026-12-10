@@ -1,0 +1,325 @@
+ANTENA — CÓMO FUNCIONA DE VERDAD Y CÓMO AUTOMATIZARLO
+=====================================================
+
+(Explicación reescrita a partir de tu nota original:
+ "busca el nombre dentro de los optionalavatares del personaje, busca ese nombre en las dumps,
+  Matrix4x4f, el float e33 = 1 y cámbialo a 100.0, e importa las dumps modificadas en los avatares
+  seleccionados". Aquí está lo mismo, pero con el offset exacto, con lo que hay que comprobar y
+  con la parte de automatización por archivo.)
+
+
+1. QUÉ ES LO QUE SE CAMBIA
+--------------------------
+Un avatar de Free Fire es un bundle UnityFS con mallas UMA. Dentro de la malla hay una lista de
+matrices (Matrix4x4f) que se llama `bindPoses`: son las matrices inversas de bind pose del skinning,
+una por hueso.
+
+Cada una de esas matrices son 16 floats seguidos, en este orden:
+
+    e00 e01 e02 e03
+    e10 e11 e12 e13
+    e20 e21 e22 e23
+    e30 e31 e32 e33
+
+En un avatar sano la última fila es (0, 0, 0, 1):
+
+    e30 = 0     e31 = 0     e32 = 0     e33 = 1
+
+`e33` es el término que multiplica la componente w (homogénea). Se cambia a 100:
+
+    e33: 1.0  ->  100.0
+
+Resultado: cada vértice sale con w ≈ 100 en vez de 1 y el pipeline lo escala/desplaza por ese w,
+así que el modelo se estira hacia arriba. Eso es el efecto "antena". No cambia la geometría, ni las
+texturas, ni las recetas, ni el índice del bundle: solo cómo se transforman los vértices al animar.
+
+
+2. DÓNDE ESTÁ EXACTAMENTE (RUTA)
+--------------------------------
+En el SerializedFile del avatar:
+
+    MonoBehaviour (el mesh)            <- class_id 114
+      └─ meshData : UMAMeshData
+           └─ bindPoses : vector<Matrix4x4f>
+                ├─ int32  count          <- número de matrices
+                └─ Matrix4x4f[count]     <- 64 bytes cada una
+
+Es decir: dentro del objeto no está "al principio y ya", está donde diga el objeto concreto.
+Por eso lo que hay que buscar es el patrón (abajo), no un offset fijo.
+
+
+3. ESTRUCTURA EN BYTES (LO QUE HAY QUE TOCAR)
+---------------------------------------------
+    [ int32 count ][ matriz 0 ][ matriz 1 ] ... [ matriz count-1 ]
+                    ^ 64 bytes   ^ 64 bytes
+
+Dentro de cada matriz:
+    offset +0   e00 (float)
+    offset +60  e33  <-  ESTE es el que se cambia
+    offset +64  empieza la siguiente matriz
+
+Ejemplo real medido en tu avatar "optionalab_avatar_54" (personaje Kelly):
+
+    arrays encontrados : 4
+    matrices por array : 2, 2, 7, 36
+    total              : 47 matrices
+    bytes que cambian  : 94  (= 47 x 2 bytes)
+    por qué 2 y no 4   : 1.0  =  00 00 80 3F
+                         100.0 =  00 00 C8 42
+                         solo cambian los dos bytes de arriba; los dos de abajo son 00 00.
+
+Comprobación de que está bien hecho: el contenido del bundle modificado tiene que ser idéntico al
+original salvo esos 94 bytes. Si cambia cualquier otra cosa, algo se hizo mal (o el archivo traía el
+árbol de tipos y se re-serializó de más).
+
+
+4. CÓMO DETECTARLO SIN ÁRBOL DE TIPOS
+------------------------------------
+Muchos bundles del juego no llevan árbol de tipos (o la herramienta no lo lee), así que no se puede
+ir "por nombre de campo". Se va por patrón, y se valida:
+
+  a) Recorrer cada objeto MonoBehaviour del SerializedFile.
+  b) En sus bytes, buscar un `int32 n` seguido de exactamente n*64 bytes.
+  c) Cada una de esas n matrices tiene que cumplir:
+        · e30 = 0, e31 = 0, e32 = 0        (última fila afín)
+        · e33 ≈ 1.0  ó  e33 ≥ 2            (sin tocar, o ya con antena puesta)
+        · los otros 12 valores finitos y "razonables"
+  d) El `int32 n` tiene que cuadrar EXACTO con el número de matrices que caben: si no, no es un array.
+
+Con ese filtro no se cuelan otras cosas que miden 64 bytes (por ejemplo datos de partículas o
+transformaciones, que en las pruebas salían con e33 = 0 o 0.333 y quedan descartados por el paso c).
+
+Ventaja: funciona igual en avatares cuyo árbol de tipos no viene en el archivo, y también sirve para
+volver a procesar un archivo que ya está modificado (detecta e33 ≥ 2).
+
+
+5. REEMPAQUETAR SIN ROMPER EL ARCHIVO
+-------------------------------------
+Un UnityFS no es "los bytes y ya": el contenido va troceado en bloques comprimidos y hay una tabla
+(bloques + archivos internos) que puede ir al principio o al final, y estar comprimida en LZ4, LZ4HC
+o LZMA. Reglas que aplica la herramienta:
+
+  · Se respeta la versión, la revisión de Unity y los flags del original.
+  · Se recompone con el mismo tamaño de bloque y la misma compresión que traía.
+  · El tamaño que declara la cabecera se pone igual al tamaño real del archivo, sin relleno.
+    (Muchos repacks dejan el archivo más grande que lo que dice la cabecera, y con eso hay
+     programas que fallan o el juego descarta el bundle en silencio.)
+  · Después de escribir, se vuelve a abrir el resultado y se comprueba: mismo número de objetos,
+    mismo tamaño de contenido y las 47 matrices con el valor puesto.
+
+
+6. VALORES QUE SE USAN
+----------------------
+    e33 = 100    lo normal (lo que ya probaste)
+    e33 = 50     más discreto
+    e33 = 150    más exagerado
+    e33 = 1      es el original (no hace nada)
+
+El valor se puede cambiar en la web y en el CLI. Ojo: el efecto se nota en el modelo; si exageras
+demasiado se deforma de más y se ve raro, así que prueba y sube poco a poco.
+
+
+7. AUTOMATIZAR REGLAS POR ARCHIVO
+---------------------------------
+Aquí está la parte que pedías ("automatizar reglas por archivo"). Se puede hacer de dos formas:
+
+A) En la web (pestaña "Avatares antena" -> "Reglas por archivo")
+   Tabla: patrón del nombre -> valor + modo. Ejemplos:
+
+        *keli*                  -> 60
+        optionalab_avatar_5*    -> 100
+        *mesh*                  -> 150   (modo: forzar todas)
+
+   Se guardan en el navegador, así que la próxima vez que entres siguen ahí. Cuando subes 20 archivos
+   de golpe, a cada uno se le aplica la regla MÁS ESPECÍFICA que coincida con su nombre (no la última
+   de la lista: así un «*» general puesto al final no pisa a «*keli*»), y si ninguna coincide se usa
+   el valor general. El ZIP de salida trae un `_informe-antena.txt` con lo que se hizo a cada uno.
+
+B) Por CLI (para procesar una carpeta entera sin navegador)
+
+        python3 cli.py antena carpeta_avatares/ salida/ --valor 100 --modo uno \
+                         --perfil reglas.json --zip antena.zip
+
+   Y el `reglas.json` es lo mismo que usa la web:
+
+        {
+          "por_defecto": { "valor": 100, "modo": "uno" },
+          "reglas": [
+            { "patron": "*keli*",              "valor": 60 },
+            { "patron": "optionalab_avatar_5*", "valor": 100 },
+            { "patron": "assetindexer*",        "valor": 150, "modo": "todas" }
+          ]
+        }
+
+   En el CLI los archivos que no son bundles se saltan con un aviso, sin cortar la tanda.
+   El nombre de salida es SIEMPRE el mismo que el de entrada: eso no se toca nunca (ver punto 9).
+
+
+8. CHECKLIST ANTES DE METERLO AL JUEGO
+--------------------------------------
+  1. Saca el bundle original del juego y guarda una copia aparte.
+  2. Analiza el original: tiene que salir con matrices (si dice "sin matrices", ese archivo no es un
+     avatar, será una textura o el índice).
+  3. Aplica y descarga.
+  4. Vuelve a "Analizar" el archivo descargado: mismo número de matrices, todas con el valor puesto.
+  5. Copia al móvil respetando el nombre exacto del original.
+  6. Prueba con cuenta secundaria.
+
+Truco: si el juego se cierra o no pasa nada, casi siempre es (a) el nombre no es el que espera el
+build o (b) el bundle trae la bandera de cifrado 0x200 puesta sin estarlo. Para (b) está la pestaña
+"Escanear" -> "Descargar el archivo arreglado".
+
+
+9. ERRORES TÍPICOS Y QUÉ SIGNIFICAN
+-----------------------------------
+  "No es un bundle UnityFS"
+      El archivo no empieza por `UnityFS`. Será un .zip, una textura suelta o un archivo del índice.
+
+  "No he encontrado ninguna matriz de bindPoses en este archivo"
+      Es un bundle, pero no es un avatar con meshData (textura, material, índice, escena...).
+      También pasa si el archivo está cifrado de verdad: primero limpia/cifra con la pestaña Escanear.
+
+  "Ya está todo a 100: no hay nada que cambiar"
+      Ese archivo ya está hecho. Normal si vuelves a pasar el mismo.
+
+  "Nada que cambiar: sus e33 no valen 1"
+      Ya lo tocó otra herramienta con otro valor. Usa el modo "forzar todas las matrices".
+
+  "El bundle está cortado"
+      El archivo se copió a medias. Vuelve a sacarlo del juego.
+
+  El archivo pesa distinto que el original
+      Es normal: al recomprimir los bloques el tamaño cambia unos cientos de bytes. Lo que importa es
+      que el contenido (los datos descomprimidos) sea idéntico salvo las matrices, y así se comprueba
+      al escribir. NO es normal que el archivo quede con relleno detrás de la cabecera.
+
+
+10. BUNDLES QUE «NO SE DEJAN» (ERROR 28712 Y PARECIDOS)
+-------------------------------------------------------
+El error típico de otros editores es este:
+
+    Decompression failed. Error code: 28712
+    (o: «corrupt input or insufficient space in destination buffer»)
+
+Casi nunca significa que el archivo esté roto. Significa una de estas cuatro cosas:
+
+  a) La tabla de bloques declara un tamaño descomprimido MENOR que el real. El descompresor
+     reserva ese hueco, se queda corto y aborta. El motor nuevo prueba varios tamaños de buffer
+     (x1, x2, x4, x16, 64 MB) y se queda con el que devuelve datos de verdad.
+  b) La tabla está al final del archivo y detrás hay relleno (ceros o 0xFF). Se busca la tabla
+     por la baliza de la meta (16 bytes de hash a cero) y se prueba quitando el relleno.
+  c) Hay basura delante del «UnityFS» o el tamaño declarado miente. Se recorta y se recalcula.
+  d) El bundle está cifrado de verdad con UnityCN (bandera 0x200). Ahí hace falta la clave.
+
+Por eso el lector ya no se rinde con la primera interpretación: prueba la tabla al principio, al
+final, con alineación, con relleno, con bytes de más y por baliza, y se queda con la que cuadra
+de verdad (descomprime y encaja con el índice de archivos).
+
+
+11. CIFRADO (UNITYCN): CÓMO HACERLO MODIFICABLE
+-----------------------------------------------
+  · El bundle trae la bandera 0x200 y los bloques van cifrados con AES-CTR por nibbles.
+  · La clave son 16 caracteres del juego. Se saca del global-metadata.dat del APK.
+  · En la web: pestaña «Clave» -> pegas la clave (o subes el global-metadata.dat y le das a
+    buscarla). A partir de ahí la usan TODAS las pestañas, incluida «Avatares antena»
+    (antes la clave se quedaba en las otras pestañas y antena decía «no pude descomprimir»).
+  · Al guardar, si el original venía cifrado se vuelve a cifrar: el juego lo carga igual.
+  · Si no tienes la clave, el análisis te lo dice claro en vez de darte un error de compresión.
+
+  Ojo con la «bandera falsa»: hay bundles que traen 0x200 puesto sin estar cifrados. El lector
+  prueba primero en claro, así que esos se abren igual y no hace falta clave.
+
+
+12. VOLCADOS (DUMPS) PARA REVISAR O COMPARAR
+--------------------------------------------
+En «Escanear» y en «Avatares antena» tienes un botón de dump por archivo y otro para bajar todos
+(en ZIP). El .txt trae:
+
+  · Cabecera: versión, flags, compresión, tamaño real vs declarado, relleno.
+  · Tabla de bloques: tamaño descomprimido, comprimido y tipo de cada uno.
+  · Archivos internos: ruta, tamaño, offset y flags (marca cuál es el SerializedFile).
+  · Objetos: Path ID, archivo, clase, offset y tamaño (esto es lo que buscas cuando sigues
+    un nombre en las dumps).
+  · Matrices bindPoses: Path ID, offset, número y el e33 de cada una (con su offset exacto).
+  · Reglas aplicadas: patrón, valor y modo con el que se procesó ese archivo.
+
+Sirve para tres cosas: seguir un nombre hasta su Path ID, comparar dos patches, y dejar por escrito
+qué se tocó (si algo falla en el juego, el dump dice si el archivo cambió o no).
+
+
+13. ESCANEO PROFUNDO: CUÁNDO SÍ Y CUÁNDO NO
+-------------------------------------------
+El modo normal busca arrays con contador delante (int32 = número de matrices). Es la vía fiable.
+
+El «escaneo profundo» es el plan B para bundles donde el array NO lleva contador (assetindexers
+de otras builds): barre el objeto buscando tandas de 2 o más matrices afines seguidas.
+
+  · Si el archivo ya se detecta bien, el profundo NO se aplica aunque lo marques. En Kelly el
+    barrido encontraba 25 matrices de más que no son bindPoses y tocarlas rompería el avatar;
+    ahora el análisis te avisa de cuántas «de más» hay pero no las toca.
+  · Si el archivo no tiene detección normal, el profundo es la única vía y sí se aplica.
+
+
+14. LO QUE NO HACE (PARA QUE NO TE LLEVES A ENGAÑO)
+---------------------------------------------------
+  · No cambia hitbox ni huesos: para eso está la pestaña "Huesos / hitbox" (escala y posición).
+  · No cambia la forma de la malla ni las texturas.
+  · No "desbloquea" skins: trabaja sobre el bundle del avatar que le des.
+  · No adivina el nombre que espera tu build: el nombre del archivo tiene que ser el del original.
+
+=====================================================================================
+Resumen de una línea: `int32 n` + `n` matrices de 64 bytes; en cada una, el float del offset +60
+(e33) pasa de 00 00 80 3F a 00 00 C8 42. Eso, y volver a empaquetar el UnityFS sin tocar nada más.
+
+
+=====================================================================================
+15. EL ARCHIVO QUE NO ABRÍA («Decompression failed · corrupt input · 26712»)
+=====================================================================================
+Síntoma: en la pestaña Avatares antena daba error de descompresión y en Escanear salía con
+su peso correcto pero 0 objetos. En ExaGear Bundle Extractor tampoco abría.
+
+Causa: el programa que escribió ese bundle MOVIÓ los datos 1 byte y no lo anotó en la cabecera.
+La tabla de bloques apunta a una posición que ya no es; el lector descomprime basura y falla.
+No está cifrado y no está cortado: solo está desalineado.
+
+Lo que hace ahora la app, sola:
+  1. Prueba el archivo tal cual y con la bandera de cifrado quitada.
+  2. Si no abre, prueba con los datos realineados.
+  3. Si tampoco, REHACE el contenedor: vuelve a escribir cabecera y tabla con los datos en su
+     sitio. El resultado es un UnityFS limpio, del mismo tamaño aproximado y con los objetos
+     intactos (24 en tu avatar de antena).
+
+En Escanear verás «Reparado: contenedor reconstruido (1 byte(s) desplazados)» y el botón
+«Descargar el archivo arreglado». Ese es el que tienes que llevarte a ExaGear y al juego: el
+original sigue roto, la app no lo toca en disco.
+
+Los tres archivos de tus pruebas (antena grande iOS normal, avatar modificado normal iOS y el
+assetindexer de Android) ahora abren con 24 objetos y 86 matrices, y al aplicar e33 = 100 el
+resultado vuelve a abrir sin avisos y sin la bandera 0x200.
+
+
+6. MODO SEGURO (2026-12-10)
+---------------------------
+El modo «Barrido» busca el patrón de matrices por todo el archivo: puede tocar animaciones y
+otras cosas que no son el avatar, y por eso canta más en el juego. El modo «Seguro» abre los
+objetos del avatar y cambia SOLO `meshData.bindPoses` de las mallas reales. Nada de barrido, ni
+colisionadores, ni animaciones, ni texturas:
+
+    e33 de cada matriz de bindPoses -> el valor que pongas (20 por defecto)
+
+Aplicado a un avatar viejo que trae 3000, el resultado baja a 20: el cambio es mínimo frente al
+original limpio. Comprobado sobre los 22 avatares de tu zip que sí llevan antena: los 22 se
+transforman y el archivo resultante vuelve a abrir con sus objetos intactos.
+
+Si un avatar no lleva bindPoses (va limpio, sin antena), el modo seguro lo dice claro en vez de
+inventarse un cambio. Para esos no hay nada que hacer: ya está limpio.
+
+Cómo se mide el riesgo en «Chequear»:
+  - e33 = 20..100  -> normal (lo que se usa hoy)
+  - e33 = 3000     -> antena antigua, es la que más se nota (y la que más problemas da)
+  - hueso bone_Head con escala 1.5..2 -> aimbot de cabeza
+  - bone_Spine con escala 10 -> antena de mano/cuerpo
+
+Ojo con los archivos del zip que vienen a 0 bytes (hash `2jmj7l5rSw0yVb~2FvlWAYkK~2FYBwk~3D`):
+son el hash del archivo vacío. No están rotos ni cifrados: vienen vacíos de origen, no hay nada
+dentro que modificar.

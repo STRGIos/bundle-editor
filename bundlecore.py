@@ -358,7 +358,9 @@ def flat(v, p="", out=None, max_list=600):
 
 
 def short(v, n=200):
-    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    if isinstance(v, (bytes, bytearray)):
+        return v.hex()[:n * 2] + ("…" if len(v) > n else "")
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str)
     return s if len(s) <= n else s[:n] + "…"
 
 

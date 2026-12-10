@@ -22,8 +22,43 @@ y te devuelve el bundle listo para poner en el juego.
 | "Quiero tocar la hitbox" | **Huesos**: lista los huesos (`meshData.umaBones`) con posición/rotación/escala editables y descarga el bundle ya parcheado. |
 | "Este bundle no abre" | **Clave**: si el cifrado es real, se le puede poner la clave de 16 caracteres o buscarla dentro del `global-metadata.dat` del juego. |
 | "Quiero el efecto antena en el avatar" | **Avatares antena**: pone `e33 = 100` en las matrices de `meshData.bindPoses` (Matrix4x4f). Analiza antes, aplica a uno o a **muchos** archivos a la vez, y deja reglas por nombre de archivo (`*keli*` → 60) guardadas en el navegador. Explicación técnica completa en `EXPLICACION-ANTENA.txt`. |
-| "¿De qué build es este archivo y qué le hicieron?" | **Chequear** (dentro de Comparar): dice el build por el nombre del `assetindexer`, qué mod lleva dentro (antena, aimbot, antena de mano, pared gloo o limpio), el valor de `e33` / la escala del hueso, y el riesgo. Con el original de tu build al lado dice si el traslado va directo (Path ID) o por nombre. |
-| "No sé si esta pared gloo está tocada" | **Chequear → Pared gloo**: cuenta colisionadores encendidos y si lleva el parche `LevelIceWallExport` dentro. Un botón aplica las reglas de siempre: **colliders en false** y **fuera el parche IceWall**, con el archivo saliendo con su mismo nombre. |
+| "¿De qué build es este archivo y qué le hicieron?" | **Chequear**: dice el build por el nombre del `assetindexer`, qué mod lleva dentro (antena, aimbot, antena de mano, pared gloo o limpio), el valor de `e33` / la escala del hueso, y el riesgo. Con el original de tu build al lado dice si el traslado va directo (Path ID) o por nombre. |
+| "Quiero la pared gloo traspasable sin comparar nada" | **Paredes traspasables** (pestaña propia): subes la pared (`optionalab_weapon_…`) y aplica siempre las dos reglas — **todos los colisionadores a false** y **fuera el script `IceWall`**. No hay que subir el original ni comparar: una pared grande ya no da error. Acepta varias de golpe y devuelve cada archivo con su nombre. |
+| "Quiero hologramas en el arma / la ropa / la pared" | **Hologramas**: cambia el **shader** de los materiales que marques usando los códigos (`8393175`, `3504935`, …) y, si quieres, les pone color y transparencia. Los códigos son Path ID de shaders del bundle `shaders.*`. |
+| "No sé si esta pared gloo está tocada" | **Chequear**: cuenta colisionadores encendidos y si lleva el parche `IceWall` dentro (te lo dice sin tocar nada). |
+
+---
+
+## Hologramas: de dónde salen los códigos
+
+Los «códigos» de holograma (8393175, 3504935, -723329…) son **Path ID de shaders**
+del bundle `shaders.*` del juego. En el bundle del arma/ropa/pared el material
+apunta a ese shader con `m_FileID = 1` (archivo externo), así que para poner el
+holograma **solo se cambia el `m_PathID` del material**: no hay que copiar nada
+dentro del bundle.
+
+Confirmados sobre el `shaders.*` que pasó el usuario:
+
+| Código | Shader | Para |
+|---|---|---|
+| 8393175 | `BRMobile/Avatar/Glass` | holo cristal (ropa y armas) |
+| 6276975 | `BRMobile/Avatar/Cloth` | holo tela |
+| 6298710 | `BRMobile/Avatar/CutScene/Cloth_Clip_CutScene` | holo tela en cinemáticas |
+| -723329 | `BRMobile/Avatar/Skin` | holo piel / cuerpo |
+| -675285 | `BRMobile/Avatar/DefaultAvatar` | holo cuerpo (default) |
+| -333333 | `BRMobile/Special/PickupDiffuse` | holo arma A |
+| 3504935 | `BRMobile/Special/PickupDiffuse` | holo arma B |
+| -5267951441417683021 | `UI/Glass` | pared transparente A |
+| 893500320385684910 | `UI/Glass` | pared transparente B |
+
+Los códigos se aceptan **recortados** (8393175) o completos
+(839317541599106419): se comparan por el principio del Path ID. Si pegas un
+código que no está en la lista (por ejemplo `220193`, de otro build), la web lo
+usa igual: solo tiene que existir ese shader en el `shaders.*` de tu juego.
+
+El color es opcional y se aplica a la propiedad que elijas (`_Color`,
+`_TintColor`, `_Color_Tex`, `_EmissionColor`…). Si el material no tiene esa
+propiedad, no se toca y la web te lo dice al final.
 
 ---
 
@@ -272,6 +307,8 @@ app.py                 web (Flask) + interfaz (incluye «Android → iOS»)
 bundlecore.py          abrir / leer / comparar / editar / reempaquetar
 chequeo.py             identificar build, tipo de mod, riesgo, compatibilidad y
                        reglas de pared gloo (colliders + parche IceWall)
+paredes.py             paredes traspasables de una pasada (sin comparar)
+holo.py                catálogo de shaders de holograma y cambio de shader/color
 antena.py              motor del efecto antena (leer/escribir UnityFS, detectar
                        bindPoses y cambiar e33, reglas por archivo y lote)
 cli.py                 misma cosa sin navegador

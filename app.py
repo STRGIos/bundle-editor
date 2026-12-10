@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Bundle Studio — editor web de bundles UnityFS.
+ANGXL Studio — editor web de bundles UnityFS.
 
 Qué hace:
   · Abre bundles UnityFS (assetindexer, .bundle, cualquiera con firma UnityFS).
@@ -31,12 +31,33 @@ import time
 import uuid
 
 from flask import Flask, Response, jsonify, redirect, request, send_file
+from flask.json.provider import DefaultJSONProvider
 
 import bundlecore as bc
 import antena as an
 import chequeo as ch
+import holo
+import paredes
 
 app = Flask(__name__)
+
+
+class _JSONSeguro(DefaultJSONProvider):
+    """Las paredes grandes traen campos binarios (bytes) dentro del typetree.
+
+    jsonify no los sabe serializar y la petición entera se caía con
+    «Object of type bytes is not JSON serializable»: la web mostraba un error de
+    sintaxis y no había ni informe. Aquí se pasan a hex y la comparación sigue.
+    """
+
+    @staticmethod
+    def default(o):
+        if isinstance(o, (bytes, bytearray)):
+            return o.hex()
+        return DefaultJSONProvider.default(o)
+
+
+app.json = _JSONSeguro(app)
 app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_MB", "300")) * 1024 ** 2
 UP = os.environ.get("WORK_DIR", "/tmp/bundle-work")
 os.makedirs(UP, exist_ok=True)
@@ -146,6 +167,11 @@ def error_500(e):
     con 'Unexpected token <': parecía que la web estaba rota sin decir por qué.
     """
     orig = getattr(e, "original_exception", None) or e
+    try:
+        import traceback
+        traceback.print_exc()
+    except Exception:
+        pass
     txt = f"{type(orig).__name__}: {orig}"[:300]
     if request.path.startswith("/api/"):
         return jsonify(error="Se cortó el proceso en el servidor: " + txt +
@@ -481,12 +507,14 @@ def api_compare():
     reglas = [{"pid": c["pid"], "name": c["name"], "type": c["type"],
                "path": c["path"], "value": c["b"]} for c in cambios]
     payload["reglas"] = reglas
-    open(os.path.join(d, "informe.txt"), "w", encoding="utf-8").write(informe)
-    open(os.path.join(d, "cambios.json"), "w", encoding="utf-8").write(
+    # las paredes traen textos con bytes sueltos (UTF-16 raro): se escriben con
+    # reemplazo para que el informe salga igual en vez de tumbar la petición
+    open(os.path.join(d, "informe.txt"), "w", encoding="utf-8", errors="replace").write(informe)
+    open(os.path.join(d, "cambios.json"), "w", encoding="utf-8", errors="replace").write(
         json.dumps({"archivo_original": na, "archivo_modificado": nb,
                     "cambios": cambios, "borrados": res["borrados"],
                     "agregados": res["agregados"], "reglas": reglas},
-                   ensure_ascii=False, indent=1))
+                   ensure_ascii=False, indent=1, default=str))
     payload["descargas"] = {"txt": f"/api/file/{job}/informe.txt",
                             "json": f"/api/file/{job}/cambios.json",
                             "reglas": f"/api/file/{job}/reglas.json"}
@@ -1321,6 +1349,191 @@ def api_antena_apply():
     return download(paquete, "avatares-antena.zip", log, cab)
 
 
+# ------------------------------------------------- paredes gloo (sin comparar)
+@app.post("/api/walls/scan")
+def api_walls_scan():
+    """Solo mira la pared: cuántos colisionadores tiene y si lleva el parche."""
+    fs = [f for f in (request.files.getlist("file") or request.files.getlist("files"))
+          if f and f.filename]
+    if not fs:
+        return jsonify(error="Sube al menos una pared (optionalab_weapon_…)"), 400
+    detalle = []
+    for f in fs:
+        nombre = safe_name(f.filename)
+        raw = f.read()
+        tmp = os.path.join(UP, "pared-eye-" + uuid.uuid4().hex[:10] + ".bundle")
+        open(tmp, "wb").write(raw)
+        try:
+            ob = bc.open_bundle(tmp, KEY, nombre)
+            ficha = ch.analizar_pared(ob.env)
+            objetos = len({str(o.path_id) for o, tt in bc.iter_objects(ob.env)})
+            detalle.append({"ok": True, "nombre": nombre, "peso": len(raw),
+                            "objetos": objetos,
+                            "colisionadores": ficha["colisionadores"],
+                            "encendidos": ficha["encendidos"],
+                            "parche": [x["nombre"] for x in ficha["parche"]],
+                            "parche_extra": [x["nombre"] for x in ficha["parche_extra"]],
+                            "icewall_objetos": ficha["icewall_objetos"]})
+        except Exception as e:  # noqa: BLE001
+            detalle.append({"ok": False, "nombre": nombre, "peso": len(raw),
+                            "motivo": str(e)[:250]})
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return jsonify(archivos=detalle, total=len(detalle))
+
+
+@app.post("/api/walls/apply")
+def api_walls_apply():
+    """Reglas fijas: colisionadores a false + fuera el script IceWall.
+
+    No compara con nada ni necesita el original: sube la pared y sale lista.
+    """
+    fs = [f for f in (request.files.getlist("file") or request.files.getlist("files"))
+          if f and f.filename]
+    if not fs:
+        return jsonify(error="Sube al menos una pared (optionalab_weapon_…)"), 400
+    extra = _flag("extra")
+    detalle, salidas, log = [], [], []
+    for f in fs:
+        nombre = safe_name(f.filename)
+        try:
+            r = paredes.aplicar(f.read(), nombre, KEY, extra, UP)
+        except Exception as e:  # noqa: BLE001
+            log.append("✗ %s · %s" % (nombre, str(e)[:200]))
+            detalle.append({"ok": False, "nombre": nombre, "motivo": str(e)[:250]})
+            continue
+        salidas.append((nombre, r["data"]))
+        a, b = r["antes"], r["despues"]
+        log.append("✓ %s · colisionadores %d → %d encendidos · IceWall %s · %d bytes"
+                   % (nombre, a["encendidos"], b["encendidos"],
+                      "fuera" if a["parche"] and not b["parche"] else "no estaba",
+                      r["bytes"]))
+        detalle.append({"ok": True, "nombre": nombre, "antes": a, "despues": b,
+                        "bytes": r["bytes"], "aviso": r["aviso"],
+                        "colliders_apagados": r["colliders_apagados"],
+                        "borrados": r["borrados"], "log": r["log"]})
+
+    if not salidas:
+        return jsonify(error="No se pudo preparar ninguna pared", detalle=detalle, log=log), 400
+
+    cab = {"X-Detalle": json.dumps(detalle, ensure_ascii=True)}
+    if len(salidas) == 1:
+        return download(salidas[0][1], salidas[0][0], log, cab)
+    paquete = an.zip_de(salidas + [("_informe-paredes.txt", paredes.informe(detalle))])
+    return download(paquete, "paredes-traspasables.zip", log, cab)
+
+
+# ------------------------------------------------------------ hologramas
+@app.post("/api/holo/scan")
+def api_holo_scan():
+    """Lista los materiales del bundle y qué shader lleva cada uno."""
+    f = request.files.get("file")
+    if not f:
+        return jsonify(error="Sube el bundle (arma, ropa o pared)"), 400
+    job, d = new_job("holo")
+    pa = os.path.join(d, "a.bin")
+    f.save(pa)
+    na = safe_name(f.filename)
+    open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(na)
+    try:
+        ob = bc.open_bundle(pa, KEY, na)
+        res = holo.analizar(ob.env)
+    except Exception as e:  # noqa: BLE001
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error="No pude abrir el archivo: " + str(e)[:300]), 400
+    res["id"] = job
+    res["nombre"] = na
+    res["peso"] = os.path.getsize(pa)
+    return jsonify(res)
+
+
+@app.post("/api/holo/apply")
+def api_holo_apply():
+    """Cambia el shader de los materiales elegidos (y el color, si se pide)."""
+    job = request.form.get("id", "")
+    try:
+        d = job_dir(job)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    pa = os.path.join(d, "a.bin")
+    if not os.path.exists(pa):
+        return jsonify(error="Vuelve a subir el archivo: la sesión ya no está."), 400
+    try:
+        pids = json.loads(request.form.get("pids") or "[]")
+    except Exception:
+        return jsonify(error="La lista de materiales no es válida"), 400
+    if not isinstance(pids, list) or not pids:
+        return jsonify(error="Marca al menos un material"), 400
+    try:
+        shader_pid = holo.resolver_codigo(request.form.get("codigo") or "")
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+
+    color = None
+    hexc = (request.form.get("color") or "").strip().lstrip("#")
+    if hexc:
+        if len(hexc) == 8:
+            r, g, b, a = (int(hexc[i:i + 2], 16) / 255 for i in (0, 2, 4, 6))
+        elif len(hexc) == 6:
+            r, g, b = (int(hexc[i:i + 2], 16) / 255 for i in (0, 2, 4))
+            a = 1.0
+        else:
+            return jsonify(error="El color no es válido"), 400
+        color = (round(r, 5), round(g, 5), round(b, 5), round(a, 3))
+    prop = (request.form.get("prop") or "").strip()
+    nombre_archivo = read_name(d)
+
+    try:
+        ob = bc.open_bundle(pa, KEY, nombre_archivo)
+        r = holo.aplicar(ob.env, pids, shader_pid, color=color, prop=prop)
+        out = bc.save_bundle(ob.env)
+        out = bc.pad_to(out, os.path.getsize(pa))
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude escribir el archivo: " + str(e)[:300]), 400
+
+    # comprobación: se reabre lo que se entrega y se cuentan los materiales
+    ver = {"materiales": 0, "con_shader": 0, "color_aplicado": 0}
+    try:
+        vt = os.path.join(d, "ver.bin")
+        open(vt, "wb").write(out)
+        ov = bc.open_bundle(vt, KEY, nombre_archivo)
+        for o, tt in bc.iter_objects(ov.env):
+            if o.type.name != "Material" or not isinstance(tt, dict):
+                continue
+            if str(o.path_id) not in [str(p) for p in pids]:
+                continue
+            ver["materiales"] += 1
+            if str((tt.get("m_Shader") or {}).get("m_PathID")) == str(shader_pid):
+                ver["con_shader"] += 1
+            if color and prop:
+                for par in (tt.get("m_SavedProperties") or {}).get("m_Colors") or []:
+                    try:
+                        if par[0] == prop and abs(par[1].get("r", 0) - color[0]) < 1e-3:
+                            ver["color_aplicado"] += 1
+                    except Exception:
+                        pass
+        os.remove(vt)
+    except Exception as e:  # noqa: BLE001
+        ver["error"] = str(e)[:200]
+
+    open(os.path.join(d, "out.bin"), "wb").write(out)
+    return jsonify(ok=True, cambios=r["tocados"], fallidos=r["fallidos"],
+                   shader=shader_pid, verificacion=ver, bytes=len(out),
+                   descarga=f"/api/holo/out/{job}", nombre=nombre_archivo)
+
+
+@app.get("/api/holo/out/<job>")
+def api_holo_out(job):
+    d = job_dir(job)
+    p = os.path.join(d, "out.bin")
+    if not os.path.exists(p):
+        return jsonify(error="no existe"), 404
+    return download(open(p, "rb").read(), read_name(d))
+
+
 @app.post("/api/key")
 def api_key():
     global KEY
@@ -1368,6 +1581,20 @@ def api_guide():
 
 # ---------------------------------------------------------------- guía
 GUIA = [
+    ("0. Pared gloo traspasable (lo más rápido)", [
+        "Pestaña Paredes traspasables (la primera).",
+        "Sube la pared: optionalab_weapon_… (la que choca en el juego).",
+        "Pulsa 'Hacer traspasable y descargar'. No hay que subir el original ni comparar nada.",
+        "Te devuelve el mismo archivo con su mismo nombre: colisionadores a false y fuera el",
+        "script IceWall. Si quieres revisar antes sin tocar nada, usa 'Solo revisar'.",
+    ]),
+    ("0b. Hologramas (arma / ropa / pared)", [
+        "Pestaña Hologramas: sube el bundle del arma, la ropa o la pared y pulsa 'Analizar materiales'.",
+        "Elige el efecto por su código (Holo arma, Holo tela, Pared transparente…) o pega otro código.",
+        "Filtra por nombre y marca los materiales. 'Solo los que usa un renderer' quita los de relleno.",
+        "Si quieres, marca 'Cambiar también el color' y elige la propiedad (_Color, _TintColor…).",
+        "Pulsa 'Aplicar y descargar': sale con el nombre original y comprobado al reabrir.",
+    ]),
     ("1. Saca los archivos del juego", [
         "Instala ZArchiver (o MT Manager) en el móvil.",
         "Busca la carpeta de datos del juego: normalmente Android/data/…/files/… o la del OBB.",
@@ -1558,26 +1785,141 @@ tr.off td{opacity:.4}
 td.val input{width:120px;padding:3px;font-size:12px}
 .tags{display:inline-block;font-size:11px;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:var(--mut);margin-left:4px}
 .res{border:1px solid var(--line);border-radius:9px;padding:8px 10px;margin-top:8px;font-size:13px}
+.tabsep{width:1px;align-self:stretch;background:var(--line);margin:0 4px}
+.que{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0 14px;background:#0b0d11}
+.que div{display:grid;grid-template-columns:130px 1fr;gap:8px;font-size:13px;padding:3px 0}
+.que b{color:var(--ac);font-weight:600}
+.que span{color:#cfd5e0}
+.sw{display:inline-block;width:24px;height:24px;border-radius:6px;border:1px solid #222;cursor:pointer;margin:2px}
+.sw.on{outline:2px solid var(--ac);outline-offset:1px}
+.mats{max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:9px}
+.mats table{margin:0}
+.mats thead th{position:sticky;top:0;background:var(--panel);z-index:1}
+.pill{display:inline-block;font-size:11px;border-radius:20px;padding:1px 8px;border:1px solid var(--line);color:var(--mut)}
+.pill.holo{border-color:#2b6c4a;color:#6de0a4}
 </style></head><body>
 
 <!--SALIR--><h1>Bundle Studio</h1>
-<p class="s">Editor de bundles UnityFS: escanear · volcar · comparar · convertir · editar huesos</p>
+<p class="s">Paredes traspasables · hologramas · antenas · huesos · traslados</p>
 
 <div class="tabs">
-  <button class="on" data-t="scan">Escanear</button>
-  <button data-t="cmp">Comparar</button>
+  <button class="on" data-t="pared">Paredes traspasables</button>
+  <button data-t="holo">Hologramas</button>
+  <span class="tabsep"></span>
+  <button data-t="antena">Avatares antena</button>
+  <button data-t="bones">Huesos / hitbox</button>
+  <span class="tabsep"></span>
+  <button data-t="scan">Escanear</button>
+  <button data-t="check">Chequear</button>
+  <span class="tabsep"></span>
   <button data-t="cvt">Convertir</button>
   <button data-t="rev">Android → iOS</button>
-  <button data-t="bones">Huesos / hitbox</button>
-  <button data-t="antena">Avatares antena</button>
+  <span class="tabsep"></span>
+  <button data-t="cmp">Comparar</button>
   <button data-t="edit">Editar valores</button>
+  <span class="tabsep"></span>
   <button data-t="key">Clave</button>
   <button data-t="help">Guía</button>
 </div>
 
+<!-- PAREDES GLOO -->
+<section class="on" id="s-pared">
+  <h2>Paredes gloo traspasables</h2>
+  <div class="que">
+    <div><b>Qué hace</b><span>Aplica siempre las mismas dos reglas: <b>todos los colisionadores a
+      <code>false</code></b> y <b>fuera el script <code>IceWall</code></b>.</span></div>
+    <div><b>Qué necesitas</b><span>Solo la pared (<code>optionalab_weapon_…</code>). No hace falta
+      el original ni comparar con otra pared.</span></div>
+    <div><b>Qué sale</b><span>El mismo archivo, con el mismo nombre, listo para meterlo en el juego.</span></div>
+  </div>
+
+  <label>Paredes (puedes subir varias de golpe)</label>
+  <input type="file" id="pr-files" multiple>
+
+  <label style="text-transform:none;font-weight:400"><input type="checkbox" id="pr-extra">
+    Quitar también <code>LevelIceWallExport</code> y <code>LevelIceWall</code>
+    (opcional: no hacen falta para atravesarla)</label>
+
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+    <button class="act" id="pr-go">Hacer traspasable y descargar</button>
+    <button class="gh" style="margin:0" id="pr-eye">Solo revisar (no toca nada)</button>
+  </div>
+  <div id="pr-out"></div>
+
+  <details style="margin-top:16px"><summary>Qué se toca exactamente</summary>
+    <p class="hint">1) Cada <code>BoxCollider</code>, <code>MeshCollider</code>, <code>SphereCollider</code>,
+    <code>CapsuleCollider</code>, <code>TerrainCollider</code> y <code>WheelCollider</code> del archivo
+    pasa a <b>m_Enabled = false</b>. Nada más se toca de esos objetos.</p>
+    <p class="hint">2) Se borra el <b>MonoScript «IceWall»</b> (Path ID
+    <code>5532336164867722471</code>). Se busca primero por Path ID y, si tu build trae otro número,
+    por nombre exacto. Al quitarlo, los componentes que lo usaban se quedan sin él: eso es justo lo
+    que hace que la pared deje de responder.</p>
+    <p class="hint">Si tu archivo no trae ese script, te lo dice y no inventa nada. Los otros dos
+    (<code>LevelIceWallExport</code>, <code>LevelIceWall</code>) se quedan dentro salvo que marques la
+    casilla de arriba.</p>
+    <p class="hint">Antes de entregarte el archivo se vuelve a abrir tal cual, sin reparar nada, y se
+    cuentan los colisionadores que quedan encendidos. Si no abre, no te lo da.</p>
+  </details>
+</section>
+
+<!-- HOLOGRAMAS -->
+<section id="s-holo">
+  <h2>Hologramas (arma, ropa y pared)</h2>
+  <div class="que">
+    <div><b>Qué hace</b><span>Le cambia el <b>shader</b> a los materiales que elijas (y el color, si
+      quieres). Los códigos de holograma son Path ID de shaders del juego.</span></div>
+    <div><b>Qué necesitas</b><span>El bundle del arma (<code>optionalab_weapon_…</code>), de la ropa
+      o de la pared.</span></div>
+    <div><b>Qué sale</b><span>El mismo archivo con el shader puesto, con su nombre original.</span></div>
+  </div>
+
+  <label>Bundle (arma, ropa o pared)</label>
+  <input type="file" id="ho-file">
+  <button class="act" id="ho-scan">Analizar materiales</button>
+  <div id="ho-out"></div>
+
+  <div id="ho-work" style="display:none">
+    <h2>Paso 2 · Efecto</h2>
+    <label>Código / efecto</label>
+    <select id="ho-codigo"></select>
+    <label>…o pega otro código (se acepta recortado: 8393175)</label>
+    <input id="ho-custom" placeholder="Path ID del shader">
+    <p class="hint" id="ho-codinfo"></p>
+
+    <h2>Paso 3 · Materiales</h2>
+    <label>Filtrar por nombre</label>
+    <input id="ho-filtro" placeholder="ej.: arma, cloth, skin, pared, 3P_EW…">
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+      <button class="gh" style="margin:0" onclick="hoMarcar(1)">Marcar los filtrados</button>
+      <button class="gh" style="margin:0" onclick="hoMarcar(0)">Desmarcar todos</button>
+      <button class="gh" style="margin:0" onclick="hoMarcar(-1)">Solo los que usa un renderer</button>
+    </div>
+    <div class="mats" id="ho-tabla"></div>
+    <p class="hint" id="ho-cuenta"></p>
+
+    <h2>Paso 4 · Color (opcional)</h2>
+    <label style="text-transform:none;font-weight:400"><input type="checkbox" id="ho-color">
+      Cambiar también el color del material</label>
+    <div id="ho-colorbox" style="display:none;margin-top:8px">
+      <label>Propiedad de color</label>
+      <select id="ho-prop"></select>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;margin-top:8px">
+        <div><label>Color</label><input type="color" id="ho-hex" value="#00e5ff" style="width:70px;padding:2px"></div>
+        <div><label>Alfa (transparencia)</label><input type="number" id="ho-alfa" min="0" max="1"
+          step="0.05" value="1" style="width:90px"></div>
+      </div>
+      <p class="hint">Paleta rápida (la que me pasaste):</p>
+      <div id="ho-paleta"></div>
+    </div>
+
+    <button class="act" id="ho-go" style="margin-top:14px">Aplicar y descargar</button>
+    <div id="ho-res"></div>
+  </div>
+</section>
+
 <!-- ESCANEAR -->
-<section class="on" id="s-scan">
-  <h2>1 · Escanear un bundle</h2>
+<section id="s-scan">
+  <h2>Escanear un bundle</h2>
   <label>Archivo</label>
   <input type="file" id="scan-file">
   <button class="act" id="scan-go">Escanear</button>
@@ -1586,7 +1928,7 @@ td.val input{width:120px;padding:3px;font-size:12px}
 
 <!-- COMPARAR -->
 <section id="s-cmp">
-  <h2>2 · Comparar original vs modificado</h2>
+  <h2>Comparar original vs modificado</h2>
   <label>Original (limpio)</label><input type="file" id="cmp-a">
   <label>Modificado</label><input type="file" id="cmp-b">
   <button class="act" id="cmp-go">Comparar</button>
@@ -1606,33 +1948,37 @@ td.val input{width:120px;padding:3px;font-size:12px}
     <button class="act" id="rep-go">Aplicar los cambios y descargar</button>
     <div id="rep-out"></div>
   </div>
+</section>
 
-  <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:12px">
-    <h2>2b · Chequear (¿qué es y qué le hicieron?)</h2>
-    <p class="hint">Sube un archivo y te digo <b>de qué build es</b> y <b>qué mod lleva dentro</b>
-    (antena, aimbot, antena de mano, pared gloo…). Si además pones el original limpio de tu build,
-    te digo si el traslado se puede hacer tal cual o hay que ir por nombre. No modifica nada hasta
-    que pulses un botón.</p>
-    <label>Archivo a revisar</label><input type="file" id="chk-file">
-    <label>Original / referencia (opcional, el limpio de tu build)</label><input type="file" id="chk-ref">
-    <button class="act" id="chk-go">Chequear</button>
-    <div id="chk-out"></div>
-    <details style="margin-top:10px"><summary>Nombres de los assetindexer de Free Fire</summary>
-      <table><tr><th>Build</th><th>Nombre del archivo</th></tr>
-      <tr><td>FF Max · Android</td><td><code>assetindexer.U0jVgfPVdG5YZ2HvIuO5tFkQcCM~3D</code></td></tr>
-      <tr><td>FF Normal (Play Store) · Android</td><td><code>assetindexer.JmRaFcMzOTGGfaDFykNaobjaaSw~3D</code></td></tr>
-      <tr><td>FF Max · iOS</td><td><code>assetindexer.YJ~2FW7EkU5pRkVg51NrKyx4LXid8~3D</code></td></tr>
-      <tr><td>FF Normal · iOS</td><td><code>assetindexer.U6Zffc4YIR3DslNj3cXvYGAqz58~3D</code></td></tr>
-      <tr><td>Paredes gloo</td><td><code>optionalab_weapon_…</code></td></tr>
-      <tr><td>Aspectos de personaje (antena)</td><td><code>optionalab_avatar_…</code></td></tr>
-      </table>
-    </details>
+<!-- CHEQUEAR -->
+<section id="s-check">
+  <h2>Chequear: ¿de qué build es y qué mod lleva?</h2>
+  <div class="que">
+    <div><b>Qué hace</b><span>Dice de qué build es el archivo y qué le metieron dentro (antena,
+      aimbot, antena de mano, pared gloo o limpio).</span></div>
+    <div><b>Qué necesitas</b><span>El archivo a revisar. Si además pones el original limpio de tu
+      build, dice si el traslado va directo o por nombre.</span></div>
+    <div><b>Qué sale</b><span>Una ficha con el riesgo y qué se puede hacer. No modifica nada.</span></div>
   </div>
+  <label>Archivo a revisar</label><input type="file" id="chk-file">
+  <label>Original / referencia (opcional, el limpio de tu build)</label><input type="file" id="chk-ref">
+  <button class="act" id="chk-go">Chequear</button>
+  <div id="chk-out"></div>
+  <details style="margin-top:10px"><summary>Nombres de los assetindexer de Free Fire</summary>
+    <table><tr><th>Build</th><th>Nombre del archivo</th></tr>
+    <tr><td>FF Max · Android</td><td><code>assetindexer.U0jVgfPVdG5YZ2HvIuO5tFkQcCM~3D</code></td></tr>
+    <tr><td>FF Normal (Play Store) · Android</td><td><code>assetindexer.JmRaFcMzOTGGfaDFykNaobjaaSw~3D</code></td></tr>
+    <tr><td>FF Max · iOS</td><td><code>assetindexer.YJ~2FW7EkU5pRkVg51NrKyx4LXid8~3D</code></td></tr>
+    <tr><td>FF Normal · iOS</td><td><code>assetindexer.U6Zffc4YIR3DslNj3cXvYGAqz58~3D</code></td></tr>
+    <tr><td>Paredes gloo</td><td><code>optionalab_weapon_…</code></td></tr>
+    <tr><td>Aspectos de personaje (antena)</td><td><code>optionalab_avatar_…</code></td></tr>
+    </table>
+  </details>
 </section>
 
 <!-- CONVERTIR -->
 <section id="s-cvt">
-  <h2>3 · Convertir un mod a otra plataforma / versión</h2>
+  <h2>Convertir un mod a otra plataforma / versión</h2>
   <p class="hint">El <b>original del destino</b> es el archivo original del build donde lo vas a usar
   (misma plataforma y misma versión que tu juego). De ahí se copian el nombre y la versión de Unity.</p>
   <label>Mod (el archivo que quieres llevar)</label><input type="file" id="cvt-mod">
@@ -1646,7 +1992,7 @@ td.val input{width:120px;padding:3px;font-size:12px}
 
 <!-- TRASLADO AL REVÉS -->
 <section id="s-rev">
-  <h2>3b · Traslado al revés (Android → iOS)</h2>
+  <h2>Traslado al revés (Android → iOS)</h2>
   <p class="hint">El camino de vuelta: coges un mod de Android y lo pasas a iPhone usando el
   <b>original de iOS</b> de tu build como molde (de ahí salen el nombre, la versión de Unity y el
   índice). El contenido del mod se copia tal cual; lo único que cambia es el envase.</p>
@@ -1669,7 +2015,7 @@ td.val input{width:120px;padding:3px;font-size:12px}
 
 <!-- HUESOS -->
 <section id="s-bones">
-  <h2>4 · Huesos / hitbox</h2>
+  <h2>Huesos / hitbox</h2>
   <label>Bundle</label><input type="file" id="bn-file">
   <button class="act" id="bn-go">Cargar huesos</button>
   <div id="bn-tools" style="display:none;margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
@@ -1688,7 +2034,7 @@ td.val input{width:120px;padding:3px;font-size:12px}
 
 <!-- ANTENA -->
 <section id="s-antena">
-  <h2>5 · Avatares antena (e33)</h2>
+  <h2>Avatares antena (e33)</h2>
   <p class="hint">Sube los bundles de avatar (los <code>optionalab_avatar_…</code> o los
   <code>assetindexer…</code>) y les pone <b>e33 = 100</b> en las matrices de
   <code>meshData.bindPoses</code>. Ese es el efecto antena. No toca geometría, ni texturas, ni el
@@ -1757,7 +2103,7 @@ td.val input{width:120px;padding:3px;font-size:12px}
 
 <!-- EDITAR -->
 <section id="s-edit">
-  <h2>6 · Editar valores · aplicar reglas</h2>
+  <h2>Editar valores · aplicar reglas</h2>
   <p class="hint">Las reglas de la última comparación se cargan aquí solas: no hay que escribir nada a mano.
   Cambia el valor que quieras, desmarca lo que no quieras aplicar y dale al botón.</p>
 
@@ -2696,6 +3042,244 @@ $('#an-go').onclick = async ()=>{
       El nombre no cambia: si el bundle se llama distinto al que espera tu build, no se carga.</p>`;
     $('#an-res').innerHTML = h;
   }catch(e){ $('#an-res').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+// ==================== PAREDES GLOO TRASPASABLES ====================
+function prFiles(){
+  const fs = $('#pr-files').files;
+  if(!fs || !fs.length){ alert('Elige la pared: optionalab_weapon_…'); return null; }
+  return [...fs];
+}
+$('#pr-eye').onclick = async ()=>{
+  const fl = prFiles(); if(!fl) return;
+  const btn = $('#pr-eye'); busy(btn,true,'Revisando…');
+  const fd = new FormData(); fl.forEach(f=>fd.append('file', f));
+  try{
+    const r = await fetch('/api/walls/scan',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j = await leerJson(r);
+    if(j.error){ $('#pr-out').innerHTML = `<pre class="bad">${esc(j.error)}</pre>`; return; }
+    let h = '<table><tr><th>Archivo</th><th>Peso</th><th>Objetos</th><th>Colisionadores</th>' +
+            '<th>Encendidos</th><th>Script IceWall</th><th>Estado</th></tr>';
+    j.archivos.forEach(a=>{
+      if(!a.ok){
+        h += `<tr class="off"><td>${esc(a.nombre)}</td><td colspan="6"><span class="bad">${esc(a.motivo)}</span></td></tr>`;
+        return;
+      }
+      const est = a.encendidos
+        ? '<span class="bad">choca (hay que pasarla)</span>'
+        : '<span class="ok">ya es traspasable</span>';
+      h += `<tr><td>${esc(a.nombre)}</td><td>${Math.round(a.peso/1024)} KB</td>
+        <td>${a.objetos}</td><td>${a.colisionadores}</td><td>${a.encendidos}</td>
+        <td>${a.parche.length ? 'sí ('+esc(a.parche.join(', '))+')' : 'no está'}</td>
+        <td>${est}</td></tr>`;
+    });
+    h += '</table>';
+    $('#pr-out').innerHTML = h;
+  }catch(e){ $('#pr-out').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+$('#pr-go').onclick = async ()=>{
+  const fl = prFiles(); if(!fl) return;
+  const btn = $('#pr-go'); busy(btn,true,'Aplicando…');
+  const fd = new FormData(); fl.forEach(f=>fd.append('file', f));
+  if($('#pr-extra').checked) fd.append('extra','1');
+  try{
+    const r = await fetch('/api/walls/apply',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const tipo = r.headers.get('Content-Type')||'';
+    if(!r.ok || tipo.includes('application/json')){
+      const j = await r.json().catch(()=>({}));
+      $('#pr-out').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo preparar la pared')}</pre>`;
+      return;
+    }
+    const det = JSON.parse(r.headers.get('X-Detalle')||'[]');
+    const o = await saveBlob(r, 'pared-traspasable.bundle');
+    let h = `<pre class="ok">Listo: ${esc(o.name)} (${o.size} bytes)</pre>`;
+    h += '<table><tr><th>Archivo</th><th>Encendidos antes</th><th>Encendidos ahora</th>' +
+         '<th>IceWall</th><th>Objetos</th><th>Comprobación</th></tr>';
+    det.forEach(d=>{
+      if(!d.ok){
+        h += `<tr class="off"><td>${esc(d.nombre)}</td><td colspan="5"><span class="bad">${esc(d.motivo)}</span></td></tr>`;
+        return;
+      }
+      h += `<tr><td>${esc(d.nombre)}</td><td>${d.antes.encendidos}</td><td>${d.despues.encendidos}</td>
+        <td>${d.antes.parche.length ? (d.despues.parche.length ? '<span class="bad">sigue dentro</span>' : '<span class="ok">quitado</span>') : '<span class="hint">no estaba</span>'}</td>
+        <td>${d.despues.objetos}</td>
+        <td>${d.aviso ? '<span class="bad">'+esc(d.aviso)+'</span>' : '<span class="ok">abre bien</span>'}</td></tr>`;
+    });
+    h += '</table>';
+    h += '<p class="hint">Mete el archivo en la carpeta del juego con el mismo nombre. Ten siempre ' +
+         'copia del original antes de reemplazar.</p>';
+    $('#pr-out').innerHTML = h;
+  }catch(e){ $('#pr-out').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+// ============================ HOLOGRAMAS ============================
+const HO = {id:'', mats:[], props:[], nombre:'', sel:new Set(), cods:[]};
+const PALETA = [
+  ['#D91A1A','Rojo intenso'],['#FF4040','Rojo neón'],['#B3004D','Rojo carmesí'],['#E65926','Rojo fuego'],
+  ['#004D99','Azul profundo'],['#008CE6','Azul cielo'],['#00B3FF','Azul eléctrico'],['#2673D9','Azul brillante'],
+  ['#4099D9','Celeste'],['#1AB3CC','Cian suave'],['#00D9F2','Cian eléctrico'],['#0099BF','Turquesa'],
+  ['#0D5919','Verde oscuro'],['#008C40','Verde selva'],['#33BF4D','Verde vivo'],['#59F259','Verde neón'],
+  ['#8CCC1A','Verde lima'],['#F2D926','Amarillo fuerte'],['#FFBF1A','Dorado'],['#FFE666','Amarillo eléctrico'],
+  ['#E6661A','Naranja fuego'],['#FF8C33','Naranja'],['#D94D00','Naranja intenso'],
+  ['#661A8C','Morado oscuro'],['#8C00CC','Morado fuerte'],['#C73BFA','Violeta neón'],['#9959D9','Púrpura'],
+  ['#F23380','Rosa intenso'],['#FF66B3','Rosa neón'],['#D92673','Rosa oscuro'],
+  ['#00F2F2','Cian rayo'],['#59FF59','Verde plasma'],['#FF5900','Naranja rayo'],['#CC00FF','Morado eléctrico'],
+  ['#FFFFFF','Blanco'],['#C7B18C','Blanco crema']
+];
+$('#ho-paleta').innerHTML = PALETA.map(([hx,nm],i)=>
+  `<span class="sw" data-i="${i}" title="${esc(nm)} ${hx}" style="background:${hx}"></span>`).join('');
+$('#ho-paleta').addEventListener('click', ev=>{
+  const s = ev.target.closest('.sw'); if(!s) return;
+  document.querySelectorAll('#ho-paleta .sw').forEach(x=>x.classList.toggle('on', x===s));
+  $('#ho-hex').value = PALETA[+s.dataset.i][0];
+});
+
+$('#ho-color').onchange = ()=>{ $('#ho-colorbox').style.display = $('#ho-color').checked ? '' : 'none'; };
+
+$('#ho-codigo').onchange = ()=>{
+  const o = $('#ho-codigo').selectedOptions[0];
+  $('#ho-codinfo').textContent = o ? (o.dataset.para||'') + ' · Path ID ' + (o.dataset.pid||'') : '';
+  if(o) $('#ho-custom').value = '';
+};
+
+$('#ho-custom').addEventListener('input', ()=>{
+  const v = ($('#ho-custom').value||'').trim().replace(/\s/g,'');
+  if(!v) return;
+  const neg = v.startsWith('-');
+  const cuerpo = (neg ? v.slice(1) : v);
+  const hit = (HO.cods||[]).some(c=>{
+    const cn = c.startsWith('-');
+    return cn===neg && (c.replace('-','')===cuerpo || c.replace('-','').startsWith(cuerpo));
+  });
+  $('#ho-codinfo').textContent = hit
+    ? 'Código de la lista: vale.'
+    : 'Código nuevo: se usará tal cual (solo funciona si ese shader existe en el shaders.* de tu juego).';
+});
+
+$('#ho-scan').onclick = async ()=>{
+  const f = $('#ho-file').files[0];
+  if(!f) return alert('Elige el bundle (arma, ropa o pared)');
+  const btn = $('#ho-scan'); busy(btn,true,'Analizando…');
+  const fd = new FormData(); fd.append('file', f);
+  try{
+    const r = await fetch('/api/holo/scan',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j = await leerJson(r);
+    if(j.error){ $('#ho-out').innerHTML = `<pre class="bad">${esc(j.error)}</pre>`; return; }
+    HO.id = j.id; HO.mats = j.materiales; HO.props = j.propiedades_color; HO.nombre = j.nombre;
+    HO.sel = new Set(); HO.cods = (j.catalogo||[]).map(c=>c.codigo);
+
+    let sel = '';
+    const grupos = [['arma','Armas y coches'],['ropa','Ropa y cuerpo'],['pared','Paredes']];
+    grupos.forEach(([g,tit])=>{
+      const cs = (j.catalogo||[]).filter(c=>c.grupo===g);
+      if(!cs.length) return;
+      sel += `<optgroup label="${tit}">`;
+      cs.forEach(c=>{
+        sel += `<option value="${c.codigo}" data-pid="${c.pid}" data-para="${esc(c.para||'')}">` +
+               `${esc(c.etiqueta)} · ${c.codigo}</option>`;
+      });
+      sel += '</optgroup>';
+    });
+    $('#ho-codigo').innerHTML = sel;
+    $('#ho-codigo').onchange();
+
+    const opciones = HO.props.map(([k,n])=>`<option value="${esc(k)}">${esc(k)} (${n})</option>`).join('');
+    $('#ho-prop').innerHTML = opciones;
+    const pref = HO.props.find(([k])=>k==='_Color') || HO.props.find(([k])=>k==='_TintColor') || HO.props[0];
+    if(pref) $('#ho-prop').value = pref[0];
+
+    hoTabla();
+    $('#ho-work').style.display = '';
+    $('#ho-out').innerHTML = `<pre class="ok">${esc(j.nombre)}: ${j.materiales.length} materiales · ` +
+      `${Math.round(j.peso/1024)} KB · ${j.objetos} objetos</pre>` +
+      `<p class="hint">Abajo eliges el efecto y marcas los materiales. Si no sabes cuáles, filtra por ` +
+      `el nombre (ej. <code>3P_EW</code>, <code>cloth</code>, <code>glass</code>) y marca los filtrados.</p>`;
+  }catch(e){ $('#ho-out').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+function hoFiltro(){ return ($('#ho-filtro').value||'').trim().toLowerCase(); }
+function hoVisibles(){
+  const q = hoFiltro();
+  return HO.mats.filter(m=>!q || m.nombre.toLowerCase().includes(q));
+}
+function hoTabla(){
+  const lista = hoVisibles();
+  let h = '<table><thead><tr><th></th><th>Material</th><th>Shader actual</th><th>Usado por</th>' +
+          '<th>Path ID</th></tr></thead><tbody>';
+  lista.forEach(m=>{
+    const holo = m.holo ? ` <span class="pill holo">${esc(m.holo)}</span>` : '';
+    const on = HO.sel.has(m.pid) ? ' checked' : '';
+    h += `<tr><td><input type="checkbox" class="ho-chk" value="${m.pid}"${on}></td>
+      <td>${esc(m.nombre)}${holo}</td>
+      <td>${esc(m.shader_nombre||'(interno)')}<div class="hint">${m.shader_pid}${m.shader_file?' · file '+m.shader_file:''}</div></td>
+      <td>${m.usado_por||'—'}</td><td class="hint">${m.pid}</td></tr>`;
+  });
+  if(!lista.length) h += '<tr><td colspan="5" class="hint">Ningún material coincide con el filtro.</td></tr>';
+  h += '</tbody></table>';
+  $('#ho-tabla').innerHTML = h;
+  hoCuenta();
+}
+function hoCuenta(){
+  const n = HO.sel.size;
+  $('#ho-cuenta').textContent = n ? `${n} material(es) marcados` : 'Ningún material marcado';
+}
+$('#ho-tabla').addEventListener('change', ev=>{
+  if(!ev.target.classList.contains('ho-chk')) return;
+  if(ev.target.checked) HO.sel.add(ev.target.value); else HO.sel.delete(ev.target.value);
+  hoCuenta();
+});
+$('#ho-filtro').addEventListener('input', hoTabla);
+
+function hoMarcar(modo){
+  if(modo===0){ HO.sel.clear(); hoTabla(); return; }
+  if(modo===1) hoVisibles().forEach(m=>HO.sel.add(m.pid));
+  else HO.mats.filter(m=>m.usado_por>0).forEach(m=>HO.sel.add(m.pid));
+  hoTabla();
+}
+
+$('#ho-go').onclick = async ()=>{
+  if(!HO.id) return alert('Primero analiza el bundle');
+  const pids = [...HO.sel];
+  if(!pids.length) return alert('Marca al menos un material');
+  const custom = ($('#ho-custom').value||'').trim();
+  const codigo = custom || $('#ho-codigo').value;
+  let color = '';
+  if($('#ho-color').checked){
+    const alfa = Math.max(0, Math.min(1, parseFloat($('#ho-alfa').value||'1')));
+    const hex = ($('#ho-hex').value||'#00e5ff').replace('#','');
+    color = hex + Math.round(alfa*255).toString(16).padStart(2,'0');
+  }
+  const btn = $('#ho-go'); busy(btn,true,'Aplicando…');
+  const fd = new FormData();
+  fd.append('id', HO.id);
+  fd.append('pids', JSON.stringify(pids));
+  fd.append('codigo', codigo);
+  if(color){ fd.append('color', color); fd.append('prop', $('#ho-prop').value); }
+  try{
+    const r = await fetch('/api/holo/apply',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j = await leerJson(r);
+    if(j.error){ $('#ho-res').innerHTML = `<pre class="bad">${esc(j.error)}</pre>`; return; }
+    const dr = await fetch(j.descarga,{headers:headers()});
+    if(!dr.ok){ $('#ho-res').innerHTML = '<pre class="bad">No se pudo descargar el resultado</pre>'; return; }
+    const o = await saveBlob(dr, HO.nombre || 'bundle-mod.bundle');
+    const v = j.verificacion||{};
+    let h = `<pre class="ok">Listo: ${esc(o.name)} (${o.size} bytes)\n` +
+      `materiales cambiados: ${j.cambios}${j.fallidos? ' · con fallo: '+j.fallidos : ''}\n` +
+      `comprobado al reabrir: ${v.con_shader||0}/${v.materiales||0} con el shader nuevo` +
+      (color ? ` · color puesto en ${v.color_aplicado||0}` : '') + '</pre>';
+    if(color && v.color_aplicado===0){
+      h += `<p class="hint">El color no se pudo poner: ese material no tiene la propiedad ` +
+           `<code>${esc($('#ho-prop').value)}</code>. Prueba con otra de la lista.</p>`;
+    }
+    h += '<p class="hint">El archivo sale con el nombre original: reemplaza el del juego y ten copia ' +
+         'del original. Si el efecto no se ve, prueba otro código (A/B).</p>';
+    $('#ho-res').innerHTML = h;
+  }catch(e){ $('#ho-res').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
 };
 
