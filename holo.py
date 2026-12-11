@@ -156,9 +156,51 @@ def analizar(env) -> dict:
             "catalogo": CATALOGO, "objetos": len(list(env.objects))}
 
 
+def shaders_de(env):
+    """Lista de shaders del bundle: [{pid, nombre}]. Sirve para iOS.
+
+    En Android y en iOS los Path ID de los shaders NO tienen por qué coincidir.
+    Si el usuario sube el bundle `shaders.*` de SU build, aquí sacamos el Path ID
+    real de cada shader por nombre, y así el mismo código vale en las dos
+    plataformas.
+    """
+    out = []
+    for o, tt in bc.iter_objects(env):
+        if o.type.name != "Shader" or not isinstance(tt, dict):
+            continue
+        nombre = ""
+        pf = tt.get("m_ParsedForm")
+        if isinstance(pf, dict):
+            nombre = pf.get("m_Name") or ""
+        if not nombre:
+            nombre = tt.get("m_Name") or ""
+        out.append({"pid": str(o.path_id), "nombre": str(nombre)})
+    out.sort(key=lambda x: x["nombre"].lower())
+    return out
+
+
+def resolver_por_nombre(lista, nombre):
+    """Path ID del shader `nombre` dentro de la lista del build del usuario."""
+    n = (nombre or "").strip().lower()
+    if not n:
+        return None
+    for x in lista:
+        if (x.get("nombre") or "").lower() == n:
+            return x["pid"]
+    for x in lista:
+        if (x.get("nombre") or "").lower().endswith("/" + n):
+            return x["pid"]
+    return None
+
+
 def aplicar(env, pids, shader_pid: str, color=None, prop: str = "",
-            props_extra=None) -> dict:
-    """Cambia el shader de los materiales elegidos y, si se pide, su color."""
+            props_extra=None, transparente=True) -> dict:
+    """Cambia el shader de los materiales elegidos y, si se pide, su color.
+
+    `transparente=True` deja el material como el holograma que funciona en el
+    juego: cola de dibujo 3001 (transparente), lightmap flags 4 y la keyword
+    _TINTCOLOR_ON. Sin eso el shader se queda opaco y no se ve el efecto.
+    """
     pids = [str(p) for p in (pids or [])]
     if not pids:
         raise ValueError("no has elegido ningún material")
@@ -182,6 +224,10 @@ def aplicar(env, pids, shader_pid: str, color=None, prop: str = "",
         if not fid:
             fid = 1
         sh["m_FileID"] = fid
+        if transparente:
+            tt["m_ShaderKeywords"] = "_TINTCOLOR_ON"
+            tt["m_LightmapFlags"] = 4
+            tt["m_CustomRenderQueue"] = 3001
         if color:
             cols = (tt.get("m_SavedProperties") or {}).get("m_Colors") or []
             for i, par in enumerate(cols):

@@ -1,6 +1,50 @@
 # Bundle Studio — estado
 
-Versión: **3.2 (2026-12-10)** — base 3.1 + rescate de paredes con contenido LZMA.
+Versión: **3.3 (2026-12-11)** — antena de mano, aspectos de personaje e
+hologramas por nombre (iOS).
+
+## 3.3 (2026-12-11)
+
+### Antenas: tres tipos de verdad
+La pestaña «Avatares antena» ahora distingue y aplica los tres:
+
+| Tipo | Archivo | Qué toca | Valor normal |
+|---|---|---|---|
+| **Antena grande (cuerpo)** | `assetindexer` (avatar) | matriz 0 de `meshData.bindPoses`, **fila entera** (e30..e33) | 20 |
+| **Antena de mano** | `assetindexer` (avatar) | matriz 4 + hueso falso (`bone_Left_Weapon` → `bone_Spine1`, colgado del pecho, escala 3.0 ♀ / 3.5555 ♂) | 20 |
+| **Aspecto de personaje** | `optionalab_avatar_…` | **todas** las `meshData.extraBindPoses` | 100 (duros: 3000) |
+
+Lo que estaba mal antes:
+- Solo se escribía `e33`. Los archivos que funcionan llevan la **fila completa**
+  a 20: `(e30,e31,e32,e33) = (20,20,20,20)`. Ahora se escribe igual.
+- Los aspectos de personaje guardan sus matrices en `extraBindPoses`, no en
+  `bindPoses`: no se detectaban y la web decía «no es un avatar». Ya se leen.
+- La antena de mano necesita, además de la matriz 4, reconvertir el hueso del
+  arma. Sin eso no arrastra nada.
+
+Comprobado contra los archivos buenos del usuario:
+- `avatar original ff normal iOS` + grande 20 → **0 diferencias** con
+  «antena grande cuerpo».
+- El mismo original + mano 20 → **0 diferencias** con «antena mano iOS ff normal».
+- `optionalab_avatar_07` + aspecto 3000 → `extraBindPoses` idénticas a las del
+  pack de angxl (11 matrices).
+
+### Hologramas en iOS
+Los códigos (8393175, 6276975, -723329…) son **Path ID de shaders**, y en iOS no
+tienen por qué coincidir con Android. Nuevo: si subes el `shaders.*` de **tu**
+build, la app busca cada shader **por nombre** (`BRMobile/Avatar/Glass`,
+`BRMobile/Avatar/Cloth`, `BRMobile/Special/PickupDiffuse`…) y escribe el Path ID
+real de tu plataforma. Mismo código, sirve en las dos.
+
+Además el holograma ahora deja el material como el archivo que funciona:
+`m_CustomRenderQueue = 3001`, `m_LightmapFlags = 4`, `m_ShaderKeywords = _TINTCOLOR_ON`.
+
+Probado: arma `optionalab_weapon_058` + `shaders.*` → 144 shaders leídos, los 9
+códigos resueltos por nombre, 5 materiales cambiados y verificados al reabrir.
+
+### Otras
+- El barrido de bytes ya no mete ruido en objetos que traen `meshData` vacío.
+- Los avisos distinguen «aspecto de personaje» de «esto no es un avatar».
 
 ## Qué pasó en la 3.0 y por qué pesaba menos
 El rebuild del motor de antena se hizo sobre una copia antigua del proyecto y se

@@ -569,12 +569,67 @@ def _e33_de(mat):
     return None
 
 
-def _poner(mat, valor):
+def _poner(mat, valor, fila=False):
+    """Escribe e33 (o la fila entera e30..e33) en una matriz.
+
+    La antena grande y la de mano de los archivos que funcionan llevan la FILA
+    completa a 20: (e30, e31, e32, e33) = (20, 20, 20, 20). Con solo e33 el
+    resultado se queda corto. Por eso `fila=True` escribe los cuatro.
+    """
+    v = float(valor)
     if isinstance(mat, dict):
-        mat["e33"] = float(valor)
+        mat["e33"] = v
+        if fila:
+            mat["e30"] = v
+            mat["e31"] = v
+            mat["e32"] = v
         return True
     if isinstance(mat, list) and len(mat) >= 16:
-        mat[15] = float(valor)
+        mat[15] = v
+        if fila:
+            mat[12] = v
+            mat[13] = v
+            mat[14] = v
+        return True
+    return False
+
+
+def _fila_de(mat):
+    """(e30, e31, e32, e33) de una matriz del árbol."""
+    try:
+        if isinstance(mat, dict):
+            return (float(mat.get("e30", 0.0)), float(mat.get("e31", 0.0)),
+                    float(mat.get("e32", 0.0)), float(mat.get("e33", 0.0)))
+        if isinstance(mat, (list, tuple)) and len(mat) >= 16:
+            return tuple(float(x) for x in mat[12:16])
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _fila_sana(mat):
+    """¿La matriz sigue siendo afín normal, (0,0,0,1)?"""
+    f = _fila_de(mat)
+    return bool(f) and all(abs(x) < 1e-6 for x in f[:3]) and abs(f[3] - 1.0) < 1e-6
+
+
+def _normalizar(mat):
+    """Devuelve la matriz a la fila (0,0,0,1). True si hubo que tocarla."""
+    if _fila_sana(mat):
+        return False
+    return _poner(mat, 1.0, fila=False) and _cero_fila(mat)
+
+
+def _cero_fila(mat):
+    if isinstance(mat, dict):
+        mat["e30"] = 0.0
+        mat["e31"] = 0.0
+        mat["e32"] = 0.0
+        return True
+    if isinstance(mat, list) and len(mat) >= 16:
+        mat[12] = 0.0
+        mat[13] = 0.0
+        mat[14] = 0.0
         return True
     return False
 
@@ -657,10 +712,13 @@ def _mallas(env, profundo=False):
         encontrado = False
         if isinstance(tt, dict):
             md = tt.get("meshData")
-            cont = md.get("bindPoses") if isinstance(md, dict) else None
-            if isinstance(cont, list) and cont:
-                mallas.append(_de_arbol(idx, o, tt, cont, "meshData.bindPoses"))
-                encontrado = True
+            if isinstance(md, dict):
+                for clave, campo, extra in (("bindPoses", "meshData.bindPoses", False),
+                                            ("extraBindPoses", "meshData.extraBindPoses", True)):
+                    cont = md.get(clave)
+                    if isinstance(cont, list) and cont:
+                        mallas.append(_de_arbol(idx, o, tt, cont, campo, md=md, extra=extra))
+                        encontrado = True
             if not encontrado:
                 cont = tt.get("m_BindPose")
                 if isinstance(cont, list) and cont:
@@ -668,6 +726,9 @@ def _mallas(env, profundo=False):
                     encontrado = True
 
         if encontrado:
+            continue
+        if isinstance(tt, dict) and isinstance(tt.get("meshData"), dict):
+            # trae meshData pero sin matrices: no hay nada que buscar a ciegas
             continue
         try:
             crudo = o.get_raw_data()
@@ -714,20 +775,29 @@ def zona_hueso(nombre):
     return ""
 
 
-def tabla_huesos(md):
+def tabla_huesos(md, extra=False):
     """Mapa índice-de-matriz → nombre del hueso, en el ORDEN de bindPoses.
 
     `meshData.bindPoses[i]` es la matriz del hueso `meshData.boneNameHashes[i]`, y
     ese hash se resuelve a un nombre con la lista `meshData.umaBones`. Con esto la
     web puede decir «estás tocando el hueso tal, zona cuello» en vez de «matriz 8».
+
+    Con `extra=True` usa `extraBindPoses` / `extraBoneNameHashes` / `extraBones`,
+    que es donde los aspectos de personaje (optionalavatar) guardan las matrices
+    de la ropa: faldas, telas y huesos «Cheat_L / Cheat_R».
     """
     if not isinstance(md, dict):
         return []
-    hashes = md.get("boneNameHashes")
+    if extra:
+        hashes = md.get("extraBoneNameHashes")
+        lista = md.get("extraBones")
+    else:
+        hashes = md.get("boneNameHashes")
+        lista = md.get("umaBones")
     if not isinstance(hashes, list):
         return []
     por_hash = {}
-    for b in md.get("umaBones") or []:
+    for b in lista or []:
         if isinstance(b, dict) and "hash" in b:
             por_hash[b.get("hash")] = str(b.get("name") or "")
     out = []
@@ -737,16 +807,18 @@ def tabla_huesos(md):
     return out
 
 
-def _de_arbol(idx, o, tt, cont, campo):
+def _de_arbol(idx, o, tt, cont, campo, md=None, extra=False):
     e33 = []
     for mat in cont:
         v = _e33_de(mat)
         e33.append(round(v, 6) if v is not None else None)
-    md = tt.get("meshData") if isinstance(tt, dict) else None
+    if md is None and isinstance(tt, dict):
+        md = tt.get("meshData")
     return {"objeto": idx, "path_id": o.path_id,
             "tipo": getattr(o.type, "name", ""), "nombre": _nombre(o, tt),
             "campo": campo, "matrices": len(cont), "e33": e33, "origen": "arbol",
-            "huesos": tabla_huesos(md) if isinstance(md, dict) else [],
+            "extra": bool(extra),
+            "huesos": tabla_huesos(md, extra=extra) if isinstance(md, dict) else [],
             "_tt": tt, "_cont": cont}
 
 
@@ -777,6 +849,7 @@ def analizar(raw, profundo=False):
             "modo": m["origen"],
             "campo": m["campo"],
             "tipo": m["tipo"],
+            "extra": bool(m.get("extra")),
             "e33_1": sum(1 for v in m["e33"] if v is not None and abs(v - 1.0) < 1e-6),
             "e33_100": sum(1 for v in m["e33"] if v is not None and abs(v - 100.0) < 1e-3),
             "e33_valores": vals[:8],
@@ -790,7 +863,8 @@ def analizar(raw, profundo=False):
 
     aviso = ""
     es_avatar = any((h.get("name") or "").lower() == "bone_head"
-                    for m in mallas for h in (m.get("huesos") or []))
+                    for m in mallas if not m.get("extra") for h in (m.get("huesos") or []))
+    es_aspecto = any(m.get("extra") for m in mallas)
     if info["objetos"] == 0:
         aviso = ("El archivo está VACÍO por dentro (0 objetos). No es un mod: no "
                  "cambia nada en el juego.")
@@ -798,6 +872,10 @@ def analizar(raw, profundo=False):
         aviso = ("El archivo abre bien (%d objetos) pero no trae matrices de "
                  "bindPoses: no es un bundle de avatar, o las guarda de otra forma. "
                  "Prueba «Escaneo profundo»." % info["objetos"])
+    elif mallas and es_aspecto and not es_avatar:
+        aviso = ("Es un ASPECTO DE PERSONAJE (optionalavatar): sus matrices de ropa van en "
+                 "extraBindPoses. Para este archivo elige el tipo «Aspecto de personaje» y "
+                 "un valor de 100 (o el que quieras): eso es la antena de los aspectos.")
     elif mallas and not es_avatar:
         aviso = ("Este archivo NO es un avatar (no tiene el hueso bone_Head): es un "
                  "arma, una pared o un efecto. El modo antena no se le puede aplicar; "
@@ -834,6 +912,8 @@ def analizar(raw, profundo=False):
             "nota": info["nota"],
         },
         "aviso": aviso,
+        "tipo": ("aspecto" if es_aspecto and not es_avatar
+                 else "avatar" if es_avatar else "otro"),
         "mallas": lista,
         "totales": {
             "arrays": len(mallas),
@@ -995,15 +1075,36 @@ def dump(raw, nombre="", reglas=None, profundo=False, max_objetos=20000):
 def _destino_k(modo, objetivo, k, valor):
     """Qué valor hay que dejar en la matriz k. None = no se toca.
 
-    En el modo «antena» se normaliza todo a 1 y solo la matriz del hueso de la
-    antena se queda con el valor. Así un archivo que ya venía deformado (con todas
-    las matrices a 100) vuelve a quedar bien en la misma pasada.
+    En los modos de antena se normaliza todo a 1 y solo la matriz del hueso de la
+    antena se queda con el valor. Así un archivo que ya venía deformado vuelve a
+    quedar bien en la misma pasada.
     """
     if objetivo is None:
         return valor
-    if modo == "antena":
+    if modo in MODOS_ANTENA:
         return valor if k in objetivo else 1.0
     return valor if k in objetivo else None
+
+
+MODOS_ANTENA = ("antena", "grande", "mano")
+
+# Índice de matriz de cada tipo de antena en un avatar (assetindexer).
+#   · grande → matriz 0: el hueso raíz/cuerpo. Estira el avatar entero hacia arriba.
+#   · mano   → matriz 4: el hueso del arma en la mano. Sale una antena fina del arma.
+# Los dos se escriben con la FILA completa a `valor`, que es como vienen los
+# archivos que funcionan en el juego: (e30,e31,e32,e33) = (20,20,20,20).
+ANTENA_IDX = {"antena": 0, "grande": 0, "mano": 4}
+
+# Receta del hueso de la mano: el archivo bueno renombra el hueso del arma
+# (bone_Left_Weapon) a bone_Spine1, lo cuelga de la clavícula y lo escala.
+# Se aplica solo en el modo «mano»; los números salen del archivo que funciona.
+HUESO_MANO = {
+    "desde": "bone_left_weapon",
+    "nombre": "bone_Spine1",
+    "padre": "bone_leftclav",
+    "rot": (0.0, 0.6863211989402771, 3.6239077871869085e-06, 9.350973186883493e-07),
+    "escala": {"male": 3.5555556, "female": 3.0},
+}
 
 
 def _indices_objetivo(modo, huesos, tabla):
@@ -1011,8 +1112,16 @@ def _indices_objetivo(modo, huesos, tabla):
 
     Devuelve (set_de_indices | None, nota). None = todas las que cumplan la regla.
     """
-    if modo == "antena":
-        return {0}, "solo el hueso de la antena (matriz 0)"
+    if modo in ANTENA_IDX:
+        k = ANTENA_IDX[modo]
+        nombre = ""
+        if 0 <= k < len(tabla):
+            nombre = tabla[k].get("name") or ""
+        etiqueta = "antena grande (cuerpo)" if modo in ("antena", "grande") else "antena de mano"
+        return {k}, "%s: matriz %d%s" % (
+            etiqueta, k, (" · " + nombre) if nombre else "")
+    if modo == "aspecto":
+        return None, "aspecto de personaje: todas las extraBindPoses"
     if modo == "huesos":
         pedidos = huesos or []
         nombres = {str((h or {}).get("name") or "").lower(): (h or {}).get("i")
@@ -1032,15 +1141,55 @@ def _indices_objetivo(modo, huesos, tabla):
     return None, "las que están en 1"
 
 
-def aplicar(raw, valor=20.0, modo="antena", profundo=False, huesos=None):
-    """Cambia e33 por `valor`.
+def _rehacer_hueso_mano(tt, is_male):
+    """Convierte el hueso del arma en el hueso falso de la antena de mano.
 
-    modo="antena" → SOLO la matriz 0 (la del hueso de la antena, bone_Spine1). Es la
-                    receta que funciona en el juego y NO deforma el cuerpo. Por defecto.
-    modo="huesos" → solo las matrices indicadas en `huesos` (índices o nombres).
-    modo="uno"    → todas las que hoy valen 1.0. Esto SÍ estira el cuerpo entero: se
-                    deja solo para experimentos.
-    modo="todas"  → todas las matrices del array, valga lo que valga.
+    Es lo que hace el archivo que funciona: bone_Left_Weapon pasa a llamarse
+    bone_Spine1, se cuelga de la clavícula, se le pone escala 3.0/3.55 y una
+    rotación de 180° en Y. Sin esto la matriz 4 no arrastra nada y no sale antena.
+    """
+    md = tt.get("meshData") if isinstance(tt, dict) else None
+    if not isinstance(md, dict):
+        return None
+    bones = md.get("umaBones")
+    if not isinstance(bones, list):
+        return None
+    por_nombre = {str(b.get("name") or "").lower(): b for b in bones if isinstance(b, dict)}
+    objetivo = por_nombre.get(HUESO_MANO["desde"])
+    padre = por_nombre.get(HUESO_MANO["padre"])
+    if objetivo is None:
+        return None
+    # el hueso falso se cuelga del padre de la clavícula (el pecho), no de la
+    # clavícula misma: es lo que lleva el archivo que funciona.
+    if padre is not None and padre.get("parent") is not None:
+        objetivo["parent"] = padre["parent"]
+    elif padre is not None and "hash" in padre:
+        objetivo["parent"] = padre["hash"]
+    objetivo["name"] = HUESO_MANO["nombre"]
+    pos = objetivo.get("position")
+    if isinstance(pos, dict):
+        pos["x"] = pos["y"] = pos["z"] = 0.0
+    rot = objetivo.get("rotation")
+    if isinstance(rot, dict):
+        rot["x"], rot["y"], rot["z"], rot["w"] = HUESO_MANO["rot"]
+    esc = objetivo.get("scale")
+    if isinstance(esc, dict):
+        v = HUESO_MANO["escala"]["male" if is_male else "female"]
+        esc["x"] = esc["y"] = esc["z"] = v
+    return "%s → %s" % (HUESO_MANO["desde"], HUESO_MANO["nombre"])
+
+
+def aplicar(raw, valor=20.0, modo="antena", profundo=False, huesos=None):
+    """Pone el valor de la antena.
+
+    modo="antena"/"grande" → matriz 0 (cuerpo). El avatar se estira entero hacia
+                             arriba. Es la antena grande de siempre.
+    modo="mano"            → matriz 4 (el hueso del arma) + hueso falso de mano.
+                             Antena fina que sale del arma/mano.
+    modo="aspecto"         → aspectos de personaje (optionalavatar): todas las
+                             `extraBindPoses` a `valor`. Aquí el valor normal es 100.
+    modo="huesos"          → solo las matrices indicadas en `huesos`.
+    modo="uno"/"todas"     → experimentos (deforman el cuerpo entero).
 
     Devuelve (bytes_nuevos, cambios, resumen).
     """
@@ -1061,23 +1210,36 @@ def aplicar(raw, valor=20.0, modo="antena", profundo=False, huesos=None):
             "Si es un assetindexer o una build rara, marca «Escaneo profundo» y "
             "vuelve a probar; si tampoco, no es un bundle de avatar.")
 
+    fila = modo in MODOS_ANTENA
     cambios, vistos, tocados = [], set(), []
     resumen = {"arrays": len(mallas), "matrices": 0, "tocadas": 0, "saltadas": 0,
                "ya": 0, "restauradas": 0, "valores": [],
                "como": info["reparacion"] or "tal cual",
-               "solo_e33": True, "modo": modo, "huesos": [], "nota": ""}
+               "solo_e33": not fila, "modo": modo, "huesos": [], "nota": "",
+               "huesos_cambiados": []}
     pendientes_barrido = {}
 
-    avatares = 0
+    avatares = aspectos = 0
     for m in mallas:
         cont = m.get("_cont")
         tabla = m.get("huesos") or []
+        es_extra = bool(m.get("extra"))
         es_avatar = any((h.get("name") or "").lower() == "bone_head" for h in tabla)
-        if es_avatar:
-            avatares += 1
-        if modo in ("antena", "huesos") and not es_avatar:
-            # armas, paredes, partículas… no son avatares: no se tocan
-            continue
+
+        if modo == "aspecto":
+            if not es_extra:
+                continue
+            aspectos += 1
+        else:
+            if es_extra:
+                # las matrices de ropa no son la antena del cuerpo
+                continue
+            if es_avatar:
+                avatares += 1
+            if modo in MODOS_ANTENA or modo == "huesos":
+                if not es_avatar:
+                    continue
+
         objetivo, nota = _indices_objetivo(modo, huesos, tabla)
         resumen["nota"] = nota
         tocadas, antes_lista = 0, []
@@ -1094,14 +1256,20 @@ def aplicar(raw, valor=20.0, modo="antena", profundo=False, huesos=None):
                 if destino is None:
                     resumen["saltadas"] += 1
                     continue
-                if abs(antes - destino) < 1e-6:
+                # en los modos de antena, las demás matrices se dejan limpias
+                if fila and destino != valor and not _fila_sana(mat):
+                    if _poner(mat, 1.0) and _cero_fila(mat):
+                        tocadas += 1
+                        resumen["restauradas"] += 1
+                    continue
+                if abs(antes - destino) < 1e-6 and (not fila or _fila_sana(mat) == (destino == 1.0)):
                     resumen["ya"] += 1
                     continue
-                if _poner(mat, destino):
+                if _poner(mat, destino, fila=fila):
                     tocadas += 1
-                    if destino == valor:
+                    if abs(destino - valor) < 1e-9:
                         tocados.append(_nombre_hueso(tabla, k))
-                    else:
+                    elif destino != 1.0:
                         resumen["restauradas"] += 1
             if tocadas:
                 o = pares[m["objeto"]][0]
@@ -1130,10 +1298,13 @@ def aplicar(raw, valor=20.0, modo="antena", profundo=False, huesos=None):
                     resumen["ya"] += 1
                     continue
                 struct.pack_into("<f", buf, p, destino)
+                if fila:
+                    for j, off in enumerate((48, 52, 56)):
+                        struct.pack_into("<f", buf, ini + k * TAM_MATRIZ + off, destino)
                 tocadas += 1
-                if destino == valor:
+                if abs(destino - valor) < 1e-9:
                     tocados.append(_nombre_hueso(tabla, k))
-                else:
+                elif destino != 1.0:
                     resumen["restauradas"] += 1
 
         if tocadas:
@@ -1149,6 +1320,22 @@ def aplicar(raw, valor=20.0, modo="antena", profundo=False, huesos=None):
                 "huesos": [x for x in tocados if x],
             })
 
+    # modo mano: además hay que rehacer el hueso del arma
+    if modo == "mano" and cambios:
+        for m in mallas:
+            if m.get("extra") or not m.get("huesos"):
+                continue
+            tt = m.get("_tt")
+            md = tt.get("meshData") if isinstance(tt, dict) else None
+            if not isinstance(md, dict):
+                continue
+            hecho = _rehacer_hueso_mano(tt, bool(md.get("isMale")))
+            if hecho:
+                o = pares[m["objeto"]][0]
+                with silencio():
+                    o.save_typetree(tt)
+                resumen["huesos_cambiados"].append(hecho)
+
     for idx, buf in pendientes_barrido.items():
         o = pares[idx][0]
         try:
@@ -1159,17 +1346,23 @@ def aplicar(raw, valor=20.0, modo="antena", profundo=False, huesos=None):
 
     resumen["huesos"] = sorted(set(x for x in tocados if x))
     resumen["avatares"] = avatares
+    resumen["aspectos"] = aspectos
     resumen["valores"] = sorted(vistos)[:10]
     if not cambios:
         if resumen["ya"] and not resumen["saltadas"]:
             raise AntenaError(
                 "Ya está todo a %g: no hay nada que cambiar. Pon otro valor si quieres "
                 "ajustarlo." % valor)
-        if modo in ("antena", "huesos") and not avatares:
+        if modo == "aspecto" and not aspectos:
             raise AntenaError(
-                "Este archivo no es un avatar (no tiene el hueso bone_Head): es un arma, "
-                "una pared o un efecto. El modo antena no se le puede aplicar.")
-        if modo in ("antena", "huesos"):
+                "Este archivo no trae matrices de ropa (extraBindPoses): no es un aspecto "
+                "de personaje. Si es un assetindexer, usa «Antena grande» o «Antena mano».")
+        if modo in MODOS_ANTENA or modo == "huesos":
+            if modo in MODOS_ANTENA and not avatares:
+                raise AntenaError(
+                    "Este archivo no es un avatar (no tiene el hueso bone_Head): es un arma, "
+                    "una pared o un efecto. Si es un aspecto de personaje "
+                    "(optionalab_avatar…), elige «Aspecto de personaje».")
             if resumen["ya"]:
                 raise AntenaError(
                     "Ese hueso ya está a %g en este archivo: no hay nada que cambiar. "
@@ -1275,6 +1468,9 @@ def zip_de(ficheros):
 # ---------------------------------------------------------------------------
 # reglas / lote
 # ---------------------------------------------------------------------------
+MODOS_VALIDOS = ("antena", "grande", "mano", "aspecto", "huesos", "uno", "todas")
+
+
 def regla_para(nombre, perfil=None):
     """(valor, modo, profundo) que toca a un archivo según el perfil de reglas.
 
@@ -1291,7 +1487,7 @@ def regla_para(nombre, perfil=None):
     d = perfil.get("por_defecto") or {}
     if d.get("valor") not in (None, ""):
         valor = _num(d["valor"], 100.0)
-    if d.get("modo") in ("antena", "huesos", "uno", "todas"):
+    if d.get("modo") in MODOS_VALIDOS:
         modo = d["modo"]
     if d.get("profundo"):
         profundo = True
@@ -1310,7 +1506,7 @@ def regla_para(nombre, perfil=None):
     if mejor is not None:
         if mejor.get("valor") not in (None, ""):
             valor = _num(mejor["valor"], valor)
-        if mejor.get("modo") in ("antena", "huesos", "uno", "todas"):
+        if mejor.get("modo") in MODOS_VALIDOS:
             modo = mejor["modo"]
         if mejor.get("profundo") is not None:
             profundo = bool(mejor["profundo"])

@@ -1411,7 +1411,7 @@ def api_antena_apply():
     except Exception:
         return jsonify(error="El valor de e33 tiene que ser un número (ej.: 20)"), 400
     modo = (request.form.get("modo") or "antena").strip().lower()
-    if modo not in ("antena", "huesos", "uno", "todas"):
+    if modo not in an.MODOS_VALIDOS:
         modo = "antena"
     huesos = [x for x in str(request.form.get("huesos") or "").replace(";", ",").split(",")
               if x.strip()]
@@ -1621,6 +1621,30 @@ def api_holo_scan():
     except Exception as e:  # noqa: BLE001
         shutil.rmtree(d, ignore_errors=True)
         return jsonify(error="No pude abrir el archivo: " + str(e)[:300]), 400
+
+    # Opcional: el bundle `shaders.*` del build del usuario. Con él los códigos se
+    # resuelven POR NOMBRE, que es lo que hace falta para que los hologramas
+    # funcionen también en iOS (ahí los Path ID pueden no coincidir).
+    res["shaders_propios"] = []
+    res["resuelto_por_nombre"] = False
+    fs = request.files.get("shaders")
+    if fs and fs.filename:
+        ps = os.path.join(d, "shaders.bin")
+        fs.save(ps)
+        try:
+            obs = bc.open_bundle(ps, KEY, safe_name(fs.filename))
+            lista = holo.shaders_de(obs.env)
+            res["shaders_propios"] = lista[:400]
+            res["total_shaders"] = len(lista)
+            for c in res.get("catalogo") or []:
+                pid = holo.resolver_por_nombre(lista, c.get("shader"))
+                if pid:
+                    c["pid_local"] = pid
+            res["resuelto_por_nombre"] = any("pid_local" in c for c in res.get("catalogo") or [])
+        except Exception as e:  # noqa: BLE001
+            res["aviso_shaders"] = ("No pude leer ese bundle de shaders: %s. Se usarán los "
+                                    "Path ID de Android." % str(e)[:160])
+
     res["id"] = job
     res["nombre"] = na
     res["peso"] = os.path.getsize(pa)
@@ -1665,7 +1689,10 @@ def api_holo_apply():
 
     try:
         ob = bc.open_bundle(pa, KEY, nombre_archivo)
-        r = holo.aplicar(ob.env, pids, shader_pid, color=color, prop=prop)
+        # por defecto sí: es lo que hace que el holograma se vea (cola 3001)
+        transparente = str(request.form.get("transparente") or "1").strip().lower()
+        r = holo.aplicar(ob.env, pids, shader_pid, color=color, prop=prop,
+                         transparente=transparente not in ("0", "false", "no", "off"))
         out = bc.save_bundle(ob.env)
         out = bc.pad_to(out, os.path.getsize(pa))
     except Exception as e:  # noqa: BLE001
@@ -2205,15 +2232,30 @@ td.val input{width:120px;padding:3px;font-size:12px}
     </div>
   </div>
 
-  <label>Qué matrices tocar</label>
+  <label>Tipo de antena</label>
   <select id="an-modo">
-    <option value="antena" selected>Solo el hueso de la antena (recomendado · no deforma)</option>
+    <option value="grande" selected>Antena grande (cuerpo) · matriz 0</option>
+    <option value="mano">Antena de mano (arma) · matriz 4 + hueso falso</option>
+    <option value="aspecto">Aspecto de personaje (optionalavatar) · extraBindPoses</option>
     <option value="huesos">Elegir hueso(s) a mano</option>
     <option value="uno">Todas las que están en 1 — DEFORMA el cuerpo entero</option>
     <option value="todas">Forzar todas — DEFORMA el cuerpo entero</option>
   </select>
   <p class="hint" id="an-modo-hint">Toca la matriz 0 de cada malla (hombre y mujer). El cuerpo
   queda igual; lo que se estira es la parte del hueso de la antena.</p>
+
+  <div class="box" style="margin-top:12px">
+    <p><b>Los tres tipos, en simple:</b></p>
+    <p><b>Antena grande (cuerpo)</b> → va en el <code>assetindexer</code> del avatar. Estira
+    el cuerpo entero hacia arriba. Valor normal <b>20</b>.</p>
+    <p><b>Antena de mano</b> → también en el <code>assetindexer</code>. Sale fina desde el
+    arma/mano: toca la matriz 4 y deja el hueso del arma como hueso falso de la antena.
+    Valor normal <b>20</b>.</p>
+    <p><b>Aspecto de personaje</b> → va en los <code>optionalab_avatar_…</code> (aspectos de
+    la tienda). Ahí las matrices de la ropa están en <code>extraBindPoses</code>. Valor
+    normal <b>100</b> (los que corren fuerte usan 3000).</p>
+    <p class="hint">Si no sabes cuál es, dale a <b>Analizar</b>: te dice qué tipo de archivo es.</p>
+  </div>
 
   <div id="an-huesos-box" style="display:none">
     <label>Huesos a tocar (nombres separados por coma, o números de matriz)</label>
@@ -2290,6 +2332,17 @@ td.val input{width:120px;padding:3px;font-size:12px}
 
   <label>Bundle (arma, ropa o pared)</label>
   <input type="file" id="ho-file">
+
+  <details style="margin-top:12px">
+    <summary>¿Lo quieres para iOS? Sube también el <code>shaders.*</code> de tu build</summary>
+    <p class="hint">En Android los códigos (8393175, 6276975…) son Path ID de shaders. En iOS
+    esos números pueden ser otros: con este archivo los busco <b>por nombre</b>
+    (BRMobile/Avatar/Glass, BRMobile/Avatar/Cloth…) y el mismo código vale igual en las dos
+    plataformas. Sácalo de tu propia build: <code>.../gameassetbundles/shaders.*</code>.</p>
+    <input type="file" id="ho-shaders">
+    <p class="hint" id="ho-shaders-info"></p>
+  </details>
+
   <button class="act" id="ho-scan">Analizar materiales</button>
   <div id="ho-out"></div>
 
@@ -3167,19 +3220,25 @@ function anVaciarReglas(){
 }
 function anProfundo(){ const c = $('#an-prof'); return !!(c && c.checked); }
 function anPreset(v){ const i=$('#an-valor'); if(i) i.value = v; }
-function anModo(){
-  const m = ($('#an-modo').value||'antena');
+function anModo(ponerValor){
+  const m = ($('#an-modo').value||'grande');
   const box = $('#an-huesos-box'); if(box) box.style.display = (m==='huesos')?'block':'none';
   const h = $('#an-modo-hint');
   if(h){
-    if(m==='antena') h.textContent = 'Toca la matriz 0 de cada malla (hombre y mujer). El cuerpo queda igual; se estira solo la parte del hueso de la antena.';
+    if(m==='grande') h.textContent = 'Antena grande: toca la matriz 0 (el hueso del cuerpo) en hombre y mujer. El cuerpo queda igual de ancho; se estira hacia arriba. Valor normal 20.';
+    else if(m==='mano') h.textContent = 'Antena de mano: toca la matriz 4 (el hueso del arma) y deja el hueso del arma como hueso falso de la antena. Sale fina desde el arma. Valor normal 20.';
+    else if(m==='aspecto') h.textContent = 'Aspecto de personaje: toca TODAS las extraBindPoses de la ropa (falda, telas, huesos Cheat). Valor normal 100; los que corren fuerte usan 3000.';
     else if(m==='huesos') h.textContent = 'Toca solo los huesos que escribas abajo. Útil para probar: por ejemplo bone_Head solo.';
     else if(m==='uno') h.textContent = 'OJO: toca 46 + 40 matrices. El avatar entero se estira: es el bug del vídeo.';
     else h.textContent = 'OJO: fuerza todas las matrices del array. El avatar entero se estira.';
   }
+  if(ponerValor){
+    const i = $('#an-valor');
+    if(i) i.value = (m==='aspecto') ? 100 : 20;
+  }
 }
 function anHuesosSel(){ const i=$('#an-huesos'); return i ? i.value : ''; }
-if($('#an-modo')){ $('#an-modo').onchange = anModo; anModo(); }
+if($('#an-modo')){ $('#an-modo').onchange = ()=>anModo(true); anModo(false); }
 function anPerfil(){
   return {por_defecto:{valor:$('#an-valor').value, modo:$('#an-modo').value},
           reglas: anReglas.filter(r=>(r.patron||'').trim())};
@@ -3556,12 +3615,25 @@ $('#ho-scan').onclick = async ()=>{
   if(!f) return alert('Elige el bundle (arma, ropa o pared)');
   const btn = $('#ho-scan'); busy(btn,true,'Analizando…');
   const fd = new FormData(); fd.append('file', f);
+  const fsx = $('#ho-shaders') && $('#ho-shaders').files[0];
+  if(fsx) fd.append('shaders', fsx);
   try{
     const r = await fetch('/api/holo/scan',{method:'POST',body:hdrsForm(fd),headers:headers()});
     const j = await leerJson(r);
     if(j.error){ $('#ho-out').innerHTML = `<pre class="bad">${esc(j.error)}</pre>`; return; }
     HO.id = j.id; HO.mats = j.materiales; HO.props = j.propiedades_color; HO.nombre = j.nombre;
     HO.sel = new Set(); HO.cods = (j.catalogo||[]).map(c=>c.codigo);
+    HO.catalogo = j.catalogo || [];
+    if($('#ho-shaders-info')){
+      if(j.resuelto_por_nombre){
+        $('#ho-shaders-info').innerHTML = '<b>Shaders de tu build leídos.</b> Los códigos se ' +
+          'traducen por nombre, así que también valen para iOS.';
+      } else if(j.aviso_shaders){
+        $('#ho-shaders-info').innerHTML = '<span class="bad">' + esc(j.aviso_shaders) + '</span>';
+      } else {
+        $('#ho-shaders-info').textContent = '';
+      }
+    }
 
     let sel = '';
     const grupos = [['arma','Armas y coches'],['ropa','Ropa y cuerpo'],['pared','Paredes']];
@@ -3570,7 +3642,7 @@ $('#ho-scan').onclick = async ()=>{
       if(!cs.length) return;
       sel += `<optgroup label="${tit}">`;
       cs.forEach(c=>{
-        sel += `<option value="${c.codigo}" data-pid="${c.pid}" data-para="${esc(c.para||'')}">` +
+        sel += `<option value="${c.codigo}" data-pid="${c.pid_local||c.pid}" data-pid-and="${c.pid}" data-para="${esc(c.para||'')}">` +
                `${esc(c.etiqueta)} · ${c.codigo}</option>`;
       });
       sel += '</optgroup>';

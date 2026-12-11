@@ -1,0 +1,94 @@
+BUNDLE STUDIO 3.3 — ANTENAS (3 tipos) Y HOLOGRAMAS EN iOS
+=========================================================
+
+Qué cambió y cómo se usa. Paso a paso, sin rodeos.
+
+
+1. ANTENAS: AHORA HAY TRES TIPOS
+-------------------------------
+En la pestaña «Avatares antena» hay un desplegable «Tipo de antena»:
+
+  a) Antena grande (cuerpo) ....... matriz 0      valor 20
+  b) Antena de mano (arma) ........ matriz 4      valor 20
+  c) Aspecto de personaje ......... extraBindPoses valor 100 (duros: 3000)
+
+Cuál es cuál:
+
+  a) y b) van en el assetindexer del avatar.
+     · Grande: estira el cuerpo entero hacia arriba.
+     · Mano: sale fina desde el arma/mano. Además de la matriz 4 hay que
+       reconvertir el hueso del arma (bone_Left_Weapon pasa a bone_Spine1,
+       colgado del pecho, escala 3.0 en mujer / 3.5555 en hombre). La web lo
+       hace sola en este modo.
+
+  c) va en los optionalab_avatar_... (los aspectos de la tienda).
+     Esas matrices NO están en bindPoses, están en extraBindPoses. Por eso
+     antes la web decía «no es un avatar» y no los detectaba: ya está
+     arreglado.
+
+Detalle técnico que estaba mal antes: los archivos que funcionan en el juego
+llevan la FILA ENTERA a 20, o sea (e30, e31, e32, e33) = (20, 20, 20, 20).
+Antes la web solo escribía e33 y por eso no salía igual. Ahora escribe la fila
+completa en los modos grande y mano, y deja el resto de matrices limpias
+(0,0,0,1), así un archivo ya deformado se arregla en la misma pasada.
+
+Comprobado con tus archivos:
+  · avatar original ff normal iOS + Grande 20
+        → idéntico a «antena grande cuerpo» (0 diferencias)
+  · el mismo original + Mano 20
+        → idéntico a «antena mano iOS ff normal» (0 diferencias)
+  · optionalab_avatar_07 + Aspecto 3000
+        → extraBindPoses idénticas a las del pack de angxl
+
+
+2. CÓMO SE HACE, PASO A PASO
+----------------------------
+  1) Abre la pestaña «Avatares antena».
+  2) Sube el archivo (puedes subir varios de golpe).
+  3) Elige el tipo en el desplegable. El valor se pone solo (20 o 100).
+  4) Dale a «Analizar»: te dice qué tipo de archivo es y qué matrices trae.
+     Si es un aspecto, te lo dice y te manda al tipo «Aspecto de personaje».
+  5) «Aplicar y descargar». Te devuelve el archivo con su nombre original.
+
+Si no sabes qué tipo es: Analizar primero. No hay que adivinar.
+
+
+3. HOLOGRAMAS EN iOS
+--------------------
+Los códigos de holograma (8393175, 6276975, -723329, 3504935...) son Path ID
+de shaders del juego. En Android esos números son los de tu lista. En iOS
+pueden ser otros, y por eso antes no funcionaba.
+
+Lo que hay ahora en la pestaña «Hologramas»:
+
+  Paso 1 — sube el bundle (arma, ropa o pared).
+           Opcional: abre el desplegable «¿Lo quieres para iOS?» y sube también
+           el shaders.* de TU build (el de tu propia versión del juego).
+           Con ese archivo la web busca cada shader POR NOMBRE
+           (BRMobile/Avatar/Glass, BRMobile/Avatar/Cloth,
+           BRMobile/Special/PickupDiffuse...) y escribe el Path ID real de tu
+           plataforma. El mismo código vale en Android y en iOS.
+
+  Paso 2 — elige el efecto (o pega un código suelto).
+  Paso 3 — marca los materiales (filtro + «Marcar los filtrados»).
+  Paso 4 — color opcional (paleta completa de 35 colores).
+  Aplicar y descargar.
+
+El material se deja como el archivo que sí funciona en el juego:
+cola de dibujo 3001 (transparente), lightmap flags 4 y keyword _TINTCOLOR_ON.
+Sin eso el shader se queda opaco y el efecto no se ve.
+
+Probado: arma optionalab_weapon_058 + shaders.* → 144 shaders leídos, los 9
+códigos resueltos por nombre, 5 materiales cambiados y verificados al reabrir
+el archivo entregado.
+
+Aviso honesto: que el juego lo acepte lo confirmas tú con cuenta secundaria.
+Yo no puedo entrar al juego desde aquí.
+
+
+4. SUBIR LA VERSIÓN A RENDER
+----------------------------
+  1) Repo bundle-editor → Add file → Upload files.
+  2) Sube SUELTOS (no la carpeta): app.py, antena.py, holo.py, STATUS.md
+     (los demás no cambiaron).
+  3) Commit changes → espera el «live» → recarga con Ctrl+F5.
