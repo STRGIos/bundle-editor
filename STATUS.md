@@ -1,7 +1,81 @@
 # Bundle Studio — estado
 
-Versión: **3.3 (2026-12-11)** — antena de mano, aspectos de personaje e
-hologramas por nombre (iOS).
+Versión: **3.4 (2026-12-14)** — hologramas con el shader real, Comparar con tablas
+de shaders y pestaña nueva «Códigos / tras update».
+
+## 3.4 (2026-12-14)
+
+### Por qué los hologramas no se veían (causa real)
+Los «códigos» de los tutoriales (8393175, -333333, 6276975…) son Path ID reales,
+pero de shaders **genéricos**:
+
+- `BRMobile/Special/PickupDiffuse` (el «holo arma» viejo) es **OPACO**:
+  `QUEUE Geometry+200`, `RenderType Opaque`. Cambia el shader y el arma sigue
+  opaca → en el juego no se nota nada.
+- `BRMobile/Avatar/Glass` es el cristal del avatar (ventana de la ficha), no un holo.
+
+El shader del efecto es **`BRMobile/ArtVFX/Hologram`** (en el build del usuario:
+`-8478029966577821520`), con `_TintColor`, `_RimColor`, `_ScanColor`,
+`_SourceAlpha`, `_DestAlpha`, `_Cull` y `QUEUE Transparent`. Ese sí da el aspecto.
+
+Ahora la pestaña Hologramas trabaja con **recetas**:
+
+| Receta | Shader | Ajustes que escribe |
+|---|---|---|
+| Holo real (Hologram) | BRMobile/ArtVFX/Hologram | `_TintColor/_RimColor/_ScanColor` + `_SourceAlpha=5`, `_DestAlpha=1`, `_Cull=0`, `_Scan=1`, `_Line=1`, cola 3001 |
+| Holo cristal (Glass) | BRMobile/Avatar/Glass | `_MainColor`, `_GlassValue`, cola 3001 |
+| Holo tela / piel / cuerpo | Avatar/Cloth, Skin, DefaultAvatar | `_MainColor`, cola 3001 |
+| Pared transparente | UI/Glass | `_DimColor`, cola 3000 |
+| Arma pickup (NO es holo) | Special/PickupDiffuse | se queda para compatibilidad, avisado como opaco |
+
+Solo se escriben las propiedades que el shader declara (se leen de su
+`m_ParsedForm.m_PropInfo`), así que no se le mete basura de otro shader.
+
+### El otro fallo: subir el `shaders.*` como si fuera el arma
+En la captura del usuario el `shaders.*` estaba en la casilla del «Bundle». La web
+lo analizaba (14 materiales, 159 objetos) y no hacía nada útil. Ahora
+`es_tabla_shaders()` lo detecta (≥20 Shader y pocos materiales) y responde con un
+mensaje que dice qué subir dónde.
+
+### Comparar: JSON de 394 MB → tabla de 20 KB
+Comparar dos `shaders.*` generaba **394.820.625 bytes** de JSON (cada shader lleva
+su programa compilado y se comparaba campo por campo). En el móvil eso es
+«Unexpected end of JSON input» / la página muere. Ahora:
+
+- `SIN_DIFF_INTERNO = {Shader, TextAsset, AudioClip, Mesh}`: de esos solo se apunta
+  que el contenido cambió, no campo por campo.
+- Tope de 4000 cambios (`truncado`), con aviso en el resumen.
+- Si los dos archivos son tablas de shaders, se devuelve la **lista**
+  nombre → Path ID original → Path ID modificado → estado (.txt y .json).
+
+### Pestaña nueva: «Códigos / tras update»
+Para cuando el juego se actualiza (lo que pedía el usuario en leer2.txt):
+
+1. Sube el `shaders.*` viejo y el nuevo (los dos del juego original).
+2. `codigos.mapa()` → tabla por **nombre** con Path ID viejo, nuevo y estado
+   (igual / cambia / ya no existe / nuevo).
+3. Opcional: sube el mod y `codigos.reescribir()` cambia sus materiales a los
+   Path ID nuevos. Avisa de los materiales cuyo shader ya no existe.
+
+### Android → iOS con `shaders.*`
+Se rechaza con explicación: los shaders van compilados por plataforma, no se
+trasladan. Lo que se traslada es arma/ropa/pared; los Path ID se re-apuntan por
+nombre en la pestaña nueva.
+
+### Probado con los archivos del usuario (2026-12-14)
+- `shaders.*` iOS (147 shaders) vs `shaders.*` Android modificado (141, con 447.432
+  bytes de más): Comparar → 20 KB de respuesta, 9 shaders distintos, sin error.
+- `optionalab_weapon_058` (iOS) + su `shaders.*`: 213 materiales, cada uno con su
+  shader resuelto por nombre y columna «Dónde se ve» (`ST_Grenade`, `Model`…).
+  0 materiales apuntando a shaders inexistentes.
+- Receta «Holo real» sobre 2 materiales: sale de 2.267.885 bytes, reabre, 2/2 con
+  `-8478029966577821520`, `_TintColor/_RimColor/_ScanColor` = cian, `_SourceAlpha=5`,
+  `_DestAlpha=1`, `_Cull=0`, cola 3001.
+- `codigos.map` iOS→Android: 150 filas, 140 iguales, 1 cambia, 6 desaparecen, 3 nuevos.
+- `codigos.apply` sobre el arma: 0 cambios (los Path ID coinciden) y aviso de los
+  materiales que usan shaders que en esa tabla nueva no están.
+- Navegador real (Chromium 420x900): 14 pestañas abren, 0 errores de consola; flujo
+  completo de Hologramas por la UI (subir, analizar, filtrar, marcar, aplicar) OK.
 
 ## 3.3 (2026-12-11)
 

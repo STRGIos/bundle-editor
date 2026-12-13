@@ -640,25 +640,73 @@ def _categoria(path):
     return "campo"
 
 
+# Tipos cuyo contenido no tiene sentido comparar campo por campo: son programas
+# ya compilados (o blobs) y entre dos builds cambia todo por dentro. Compararlos
+# así generaba cientos de miles de filas y tumbaba la web (JSON de 400 MB).
+SIN_DIFF_INTERNO = {"Shader", "TextAsset", "AudioClip", "Mesh"}
+
+MAX_CAMBIOS = 4000
+
+
+def es_tabla_shaders(env) -> bool:
+    """¿Este bundle es la tabla de shaders (`shaders.*`) y no un arma/ropa/pared?"""
+    sh = mat = 0
+    for o in env.objects:
+        if o.type.name == "Shader":
+            sh += 1
+        elif o.type.name == "Material":
+            mat += 1
+    return sh >= 20 and mat <= max(6, sh * 0.35)
+
+
+def mapa_shaders(env) -> dict:
+    """{nombre: [path_id, ...]} de los shaders del bundle."""
+    out = {}
+    for o, tt in iter_objects(env):
+        if o.type.name != "Shader" or not isinstance(tt, dict):
+            continue
+        nm = ""
+        pf = tt.get("m_ParsedForm")
+        if isinstance(pf, dict):
+            nm = pf.get("m_Name") or ""
+        if not nm:
+            nm = tt.get("m_Name") or ""
+        out.setdefault(str(nm), []).append(str(o.path_id))
+    return out
+
+
 def compare_envs(env_a, env_b):
     """Diferencias completas: campos cambiados, objetos borrados y objetos nuevos."""
     A = {str(o.path_id): (o, tt) for o, tt in iter_objects(env_a) if tt is not None}
     B = {str(o.path_id): (o, tt) for o, tt in iter_objects(env_b) if tt is not None}
     cambios = []
+    truncado = False
     for pid in sorted(set(A) & set(B), key=str):
         oa_, ta = A[pid]
         tb = B[pid][1]
         nm = ta.get("m_Name") or obj_name(oa_, ta)
+        if oa_.type.name in SIN_DIFF_INTERNO:
+            if ta != tb:
+                cambios.append({"pid": pid, "name": nm, "type": oa_.type.name,
+                                "path": "(contenido compilado)",
+                                "a": short(ta, 60), "b": short(tb, 60),
+                                "categoria": "contenido"})
+            continue
         for ch in deep_diff(ta, tb):
+            if len(cambios) >= MAX_CAMBIOS:
+                truncado = True
+                break
             cambios.append({"pid": pid, "name": nm, "type": oa_.type.name,
                             "path": ch["path"], "a": ch["a"], "b": ch["b"],
                             "categoria": _categoria(ch["path"])})
+        if truncado:
+            break
     borrados = [resumen_objeto(*A[p]) for p in sorted(set(A) - set(B), key=str)]
     agregados = [resumen_objeto(*B[p]) for p in sorted(set(B) - set(A), key=str)]
     indice = [c for c in cambios if c["categoria"] == "indice"]
     return {"cambios": cambios, "borrados": borrados, "agregados": agregados,
             "indice": indice, "objetos_cambiados": sorted({c["pid"] for c in cambios}, key=str),
-            "solo_original": borrados, "solo_mod": agregados,
+            "solo_original": borrados, "solo_mod": agregados, "truncado": truncado,
             "objetos_a": len(A), "objetos_b": len(B)}
 
 

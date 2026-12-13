@@ -37,6 +37,7 @@ import bundlecore as bc
 import antena as an
 import colores as co
 import chequeo as ch
+import codigos
 import holo
 import paredes
 
@@ -626,6 +627,52 @@ def api_compare():
         shutil.rmtree(d, ignore_errors=True)
         return jsonify(error=f"No pude abrir el MODIFICADO: {_corto(e, es_mod=True)}"), 400
 
+    # Dos bundles `shaders.*`: compararlos campo por campo no tiene sentido (cada
+    # shader lleva su programa compilado dentro y entre dos builds cambia todo).
+    # Lo útil es la tabla: qué shaders hay en cada uno y con qué Path ID.
+    if bc.es_tabla_shaders(oa.env) or bc.es_tabla_shaders(ob.env):
+        ma, mb = bc.mapa_shaders(oa.env), bc.mapa_shaders(ob.env)
+        filas = []
+        for nombre in sorted(set(ma) | set(mb)):
+            pa_ = (ma.get(nombre) or [""])[0]
+            pb_ = (mb.get(nombre) or [""])[0]
+            if nombre in ma and nombre in mb:
+                estado = "igual" if set(ma[nombre]) == set(mb[nombre]) else "cambia el Path ID"
+            elif nombre in ma:
+                estado = "solo en el ORIGINAL (se pierde)"
+            else:
+                estado = "solo en el MODIFICADO (nuevo)"
+            filas.append({"shader": nombre, "original": pa_, "modificado": pb_,
+                          "estado": estado})
+        cambian = [f for f in filas if f["estado"] != "igual"]
+        payload = {
+            "id": job, "tipo": "tabla_shaders",
+            "a": {"nombre": na, "shaders": len(ma), "objetos": len(list(oa.env.objects))},
+            "b": {"nombre": nb, "shaders": len(mb), "objetos": len(list(ob.env.objects))},
+            "tabla": filas[:900], "total": len(filas), "cambian": len(cambian),
+            "resumen_mod": [
+                f"Son dos tablas de shaders ({len(ma)} vs {len(mb)}): aquí no se comparan "
+                f"campos, se compara la lista de shaders.",
+                f"Shaders distintos: {len(cambian)} de {len(filas)}.",
+                "Si lo que quieres es que un mod siga funcionando después de una "
+                "actualización, usa la pestaña «Códigos / tras update».",
+            ],
+            "cambios": [], "objetos_cambiados": [], "borrados": [], "agregados": [],
+            "indice": [], "solo_original": [], "solo_mod": [], "reglas": [],
+        }
+        open(os.path.join(d, "shaders.txt"), "w", encoding="utf-8").write(_utf(
+            "SHADER\tORIGINAL\tMODIFICADO\tESTADO\n" + "\n".join(
+                f"{f['shader']}\t{f['original']}\t{f['modificado']}\t{f['estado']}"
+                for f in filas)))
+        open(os.path.join(d, "shaders.json"), "w", encoding="utf-8").write(_utf(
+            json.dumps({"original": na, "modificado": nb, "shaders": filas},
+                       ensure_ascii=False, indent=1)))
+        payload["informe"] = ("RESUMEN\n" + "=" * 50 + "\n" +
+                              "\n".join("  · " + x for x in payload["resumen_mod"]))
+        payload["descargas"] = {"txt": f"/api/file/{job}/shaders.txt",
+                                "json": f"/api/file/{job}/shaders.json"}
+        return jsonify(payload)
+
     res = bc.compare_envs(oa.env, ob.env)
     if res["objetos_a"] == 0:
         shutil.rmtree(d, ignore_errors=True)
@@ -647,12 +694,17 @@ def api_compare():
 
     cambios = res["cambios"]
     _anotar_cambios(cambios, ob.env)
-    payload = {"id": job, "a": finfo(oa, na), "b": finfo(ob, nb),
+    payload = {"id": job, "tipo": "bundle", "truncado": res.get("truncado", False),
+               "a": finfo(oa, na), "b": finfo(ob, nb),
                "resumen_mod": _resumen_mod(cambios, res, ob.env),
                "cambios": cambios, "objetos_cambiados": res["objetos_cambiados"],
                "borrados": res["borrados"], "agregados": res["agregados"],
                "indice": res["indice"], "solo_original": res["solo_original"],
                "solo_mod": res["solo_mod"]}
+    if res.get("truncado"):
+        payload["resumen_mod"].append(
+            "Hay más de 4000 cambios: enseño los primeros 4000 para que la página no "
+            "se caiga. El .txt/.json de abajo trae lo mismo.")
     informe = "RESUMEN DEL MOD\n" + "=" * 60 + "\n"
     informe += "\n".join("  · " + x for x in payload["resumen_mod"]) + "\n\n"
     informe += build_report(payload, na, nb)
@@ -956,6 +1008,18 @@ def api_reverse():
         return jsonify(error=f"El mod no se pudo abrir: {e}"), 400
     firma_src = ch.firma_mod(om.env)
     nobj_mod = firma_src["objetos"]
+
+    # Un bundle `shaders.*` no se puede trasladar: los shaders van compilados para
+    # cada plataforma. Lo que sí se traslada es el arma/ropa/pared, y sus Path ID
+    # de shader se re-apuntan por nombre (pestaña «Códigos / tras update»).
+    if bc.es_tabla_shaders(om.env):
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error=(
+            "Eso es la TABLA DE SHADERS (shaders.*) y no se puede pasar de una "
+            "plataforma a otra: los shaders van compilados para cada una, no son datos. "
+            "Lo que sí se traslada es el arma/ropa/pared. Y si lo que quieres es que tus "
+            "mods sigan funcionando cuando el juego se actualice, usa la pestaña "
+            "«Códigos / tras update».")), 400
     log.append(f"Mod: {nmod} · {nobj_mod} objetos")
     if om.info["note"]:
         log.append(om.info["note"])
@@ -1606,7 +1670,7 @@ def api_walls_apply():
 # ------------------------------------------------------------ hologramas
 @app.post("/api/holo/scan")
 def api_holo_scan():
-    """Lista los materiales del bundle y qué shader lleva cada uno."""
+    """Lista los materiales del bundle, con su shader y en qué objeto se ven."""
     f = request.files.get("file")
     if not f:
         return jsonify(error="Sube el bundle (arma, ropa o pared)"), 400
@@ -1617,14 +1681,26 @@ def api_holo_scan():
     open(os.path.join(d, "name.txt"), "w", encoding="utf-8").write(na)
     try:
         ob = bc.open_bundle(pa, KEY, na)
+    except Exception as e:  # noqa: BLE001
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error="No pude abrir el archivo: " + _corto(e)), 400
+
+    # El error nº1 de esta pestaña: subir el `shaders.*` (la tabla de shaders)
+    # como si fuera el arma. Ahí no hay nada que pintar: hay que decirlo claro.
+    if bc.es_tabla_shaders(ob.env):
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error=(
+            "Esto es la TABLA DE SHADERS (shaders.*), no el arma. Aquí no se puede "
+            "pintar nada: esta pestaña cambia el material del arma/ropa/pared. "
+            "Súbelo así: arriba el bundle del arma (optionalab_weapon_058…) y el "
+            "shaders.* en la casilla de abajo (o al revés, da igual la plataforma).")), 400
+
+    try:
         res = holo.analizar(ob.env)
     except Exception as e:  # noqa: BLE001
         shutil.rmtree(d, ignore_errors=True)
-        return jsonify(error="No pude abrir el archivo: " + str(e)[:300]), 400
+        return jsonify(error="No pude leer los materiales: " + _corto(e)), 400
 
-    # Opcional: el bundle `shaders.*` del build del usuario. Con él los códigos se
-    # resuelven POR NOMBRE, que es lo que hace falta para que los hologramas
-    # funcionen también en iOS (ahí los Path ID pueden no coincidir).
     res["shaders_propios"] = []
     res["resuelto_por_nombre"] = False
     fs = request.files.get("shaders")
@@ -1634,16 +1710,27 @@ def api_holo_scan():
         try:
             obs = bc.open_bundle(ps, KEY, safe_name(fs.filename))
             lista = holo.shaders_de(obs.env)
-            res["shaders_propios"] = lista[:400]
+            res["shaders_propios"] = [{"pid": x["pid"], "nombre": x["nombre"]} for x in lista[:400]]
             res["total_shaders"] = len(lista)
-            for c in res.get("catalogo") or []:
-                pid = holo.resolver_por_nombre(lista, c.get("shader"))
-                if pid:
-                    c["pid_local"] = pid
-            res["resuelto_por_nombre"] = any("pid_local" in c for c in res.get("catalogo") or [])
+            res["recetas"] = holo.recetas_json(lista)
+            res["resuelto_por_nombre"] = True
+            open(os.path.join(d, "shaders.json"), "w", encoding="utf-8").write(_utf(
+                json.dumps(lista, ensure_ascii=False)))
+            # ¿los materiales del bundle apuntan a shaders que existen en ESTE build?
+            conocidos = {x["pid"] for x in lista}
+            nombres = {x["pid"]: x["nombre"] for x in lista}
+            for m in res["materiales"]:
+                if not m["shader_nombre"]:
+                    m["shader_nombre"] = nombres.get(m["shader_pid"], "")
+                if m["shader_file"]:
+                    m["shader_existe"] = m["shader_pid"] in conocidos
+            faltan = [m for m in res["materiales"]
+                      if m["shader_file"] and m["shader_pid"] not in conocidos]
+            res["shaders_que_faltan"] = len(faltan)
+            res["ejemplos_faltan"] = [m["nombre"] for m in faltan[:8]]
         except Exception as e:  # noqa: BLE001
-            res["aviso_shaders"] = ("No pude leer ese bundle de shaders: %s. Se usarán los "
-                                    "Path ID de Android." % str(e)[:160])
+            res["aviso_shaders"] = ("No pude leer ese bundle de shaders: %s. Se usarán "
+                                    "los Path ID de la tabla de siempre." % _corto(e))
 
     res["id"] = job
     res["nombre"] = na
@@ -1653,7 +1740,7 @@ def api_holo_scan():
 
 @app.post("/api/holo/apply")
 def api_holo_apply():
-    """Cambia el shader de los materiales elegidos (y el color, si se pide)."""
+    """Cambia el shader (y el color) de los materiales elegidos, con una receta."""
     job = request.form.get("id", "")
     try:
         d = job_dir(job)
@@ -1668,20 +1755,45 @@ def api_holo_apply():
         return jsonify(error="La lista de materiales no es válida"), 400
     if not isinstance(pids, list) or not pids:
         return jsonify(error="Marca al menos un material"), 400
+
+    receta_id = (request.form.get("receta") or "").strip()
+    receta = holo.POR_ID.get(receta_id) if receta_id else None
     try:
-        shader_pid = holo.resolver_codigo(request.form.get("codigo") or "")
+        codigo = request.form.get("codigo") or (receta or {}).get("codigo") or ""
+        shader_pid = holo.resolver_codigo(codigo)
     except ValueError as e:
         return jsonify(error=str(e)), 400
+
+    # Si subió su `shaders.*`, mando el Path ID real de SU build para ese shader.
+    lista = None
+    ps = os.path.join(d, "shaders.json")
+    if os.path.exists(ps):
+        try:
+            lista = json.load(open(ps, encoding="utf-8"))
+        except Exception:
+            lista = None
+    if lista and receta:
+        real = holo.resolver_por_nombre(lista, receta["shader"])
+        if real:
+            shader_pid = real
+        elif receta["grupo"] in ("holo", "pared"):
+            return jsonify(error=(
+                "En el shaders.* que subiste no está '%s', así que ese efecto no puede "
+                "funcionar en este build. Sube el shaders.* correcto o elige otro efecto."
+                % receta["shader"])), 400
 
     color = None
     hexc = (request.form.get("color") or "").strip().lstrip("#")
     if hexc:
-        if len(hexc) == 8:
-            r, g, b, a = (int(hexc[i:i + 2], 16) / 255 for i in (0, 2, 4, 6))
-        elif len(hexc) == 6:
-            r, g, b = (int(hexc[i:i + 2], 16) / 255 for i in (0, 2, 4))
-            a = 1.0
-        else:
+        try:
+            if len(hexc) == 8:
+                r, g, b, a = (int(hexc[i:i + 2], 16) / 255 for i in (0, 2, 4, 6))
+            elif len(hexc) == 6:
+                r, g, b = (int(hexc[i:i + 2], 16) / 255 for i in (0, 2, 4))
+                a = 1.0
+            else:
+                raise ValueError
+        except Exception:
             return jsonify(error="El color no es válido"), 400
         color = (round(r, 5), round(g, 5), round(b, 5), round(a, 3))
     prop = (request.form.get("prop") or "").strip()
@@ -1689,44 +1801,151 @@ def api_holo_apply():
 
     try:
         ob = bc.open_bundle(pa, KEY, nombre_archivo)
-        # por defecto sí: es lo que hace que el holograma se vea (cola 3001)
         transparente = str(request.form.get("transparente") or "1").strip().lower()
         r = holo.aplicar(ob.env, pids, shader_pid, color=color, prop=prop,
+                         receta=receta,
                          transparente=transparente not in ("0", "false", "no", "off"))
         out = bc.save_bundle(ob.env)
         out = bc.pad_to(out, os.path.getsize(pa))
     except Exception as e:  # noqa: BLE001
-        return jsonify(error="No pude escribir el archivo: " + str(e)[:300]), 400
+        return jsonify(error="No pude escribir el archivo: " + _corto(e)), 400
 
-    # comprobación: se reabre lo que se entrega y se cuentan los materiales
-    ver = {"materiales": 0, "con_shader": 0, "color_aplicado": 0}
+    # comprobación de verdad: se reabre lo que se entrega y se mira el material
+    ver = {"materiales": 0, "con_shader": 0, "color_aplicado": 0,
+           "en_tu_build": None, "los_usa_un_renderer": 0}
     try:
         vt = os.path.join(d, "ver.bin")
         open(vt, "wb").write(out)
         ov = bc.open_bundle(vt, KEY, nombre_archivo)
+        uso, _donde = holo._uso_materiales(ov.env)
+        pids_s = [str(p) for p in pids]
         for o, tt in bc.iter_objects(ov.env):
             if o.type.name != "Material" or not isinstance(tt, dict):
                 continue
-            if str(o.path_id) not in [str(p) for p in pids]:
+            if str(o.path_id) not in pids_s:
                 continue
             ver["materiales"] += 1
             if str((tt.get("m_Shader") or {}).get("m_PathID")) == str(shader_pid):
                 ver["con_shader"] += 1
-            if color and prop:
+            if uso.get(str(o.path_id)):
+                ver["los_usa_un_renderer"] += 1
+            if color:
+                objetivos_col = ([prop] if prop else []) + list(
+                    (receta or {}).get("colores") or [])
                 for par in (tt.get("m_SavedProperties") or {}).get("m_Colors") or []:
                     try:
-                        if par[0] == prop and abs(par[1].get("r", 0) - color[0]) < 1e-3:
+                        if par[0] in objetivos_col and \
+                                abs(par[1].get("r", 0) - color[0]) < 1e-3:
                             ver["color_aplicado"] += 1
+                            break
                     except Exception:
                         pass
         os.remove(vt)
+        if lista:
+            ver["en_tu_build"] = any(x["pid"] == str(shader_pid) for x in lista)
     except Exception as e:  # noqa: BLE001
-        ver["error"] = str(e)[:200]
+        ver["error"] = _corto(e)
 
     open(os.path.join(d, "out.bin"), "wb").write(out)
     return jsonify(ok=True, cambios=r["tocados"], fallidos=r["fallidos"],
-                   shader=shader_pid, verificacion=ver, bytes=len(out),
+                   shader=shader_pid, receta=receta_id or "manual",
+                   props=r.get("props_escritas") or [], avisos=r.get("avisos") or [],
+                   verificacion=ver, bytes=len(out),
                    descarga=f"/api/holo/out/{job}", nombre=nombre_archivo)
+
+
+@app.post("/api/codigos/map")
+def api_codigos_map():
+    """Mapa de Path ID viejos → nuevos entre dos tablas de shaders."""
+    fv, fn = request.files.get("viejo"), request.files.get("nuevo")
+    if not fv or not fn:
+        return jsonify(error="Faltan los dos shaders.*: el de la versión vieja y el de "
+                             "la nueva (los dos del juego original, sin mods)"), 400
+    job, d = new_job("cod")
+    pv, pn = os.path.join(d, "viejo.bin"), os.path.join(d, "nuevo.bin")
+    fv.save(pv)
+    fn.save(pn)
+    nv, nn = safe_name(fv.filename), safe_name(fn.filename)
+    try:
+        ov = bc.open_bundle(pv, KEY, nv)
+        on = bc.open_bundle(pn, KEY, nn)
+    except Exception as e:  # noqa: BLE001
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error="No pude abrir alguno de los dos: " + _corto(e)), 400
+    if not bc.es_tabla_shaders(ov.env) or not bc.es_tabla_shaders(on.env):
+        shutil.rmtree(d, ignore_errors=True)
+        return jsonify(error="Alguno de los dos no es una tabla de shaders. Aquí van los "
+                             "shaders.* del juego (el viejo y el nuevo), no el arma."), 400
+    m = codigos.mapa(ov.env, on.env)
+    open(os.path.join(d, "mapa.json"), "w", encoding="utf-8").write(_utf(
+        json.dumps({"viejo": nv, "nuevo": nn, "filas": m["filas"],
+                    "resumen": m["resumen"]}, ensure_ascii=False, indent=1)))
+    open(os.path.join(d, "mapa.txt"), "w", encoding="utf-8").write(_utf(
+        "SHADER\tVARIANTE\tPATH ID VIEJO\tPATH ID NUEVO\tESTADO\n" + "\n".join(
+            f"{f['shader']}\t{f['variante']}\t{f['viejo']}\t{f['nuevo']}\t{f['estado']}"
+            for f in m["filas"])))
+    return jsonify(id=job, viejo=nv, nuevo=nn, resumen=m["resumen"],
+                   filas=m["filas"][:1200], total=len(m["filas"]),
+                   descargas={"txt": f"/api/file/{job}/mapa.txt",
+                              "json": f"/api/file/{job}/mapa.json"})
+
+
+@app.post("/api/codigos/apply")
+def api_codigos_apply():
+    """Reescribe los Path ID de shader de un mod con los de la versión nueva."""
+    job = request.form.get("id", "")
+    try:
+        d = job_dir(job)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    fm = request.files.get("mod")
+    if not fm:
+        return jsonify(error="Sube el mod (arma, ropa, pared o avatar) al que quieres "
+                             "actualizarle los códigos"), 400
+    try:
+        mapa = json.load(open(os.path.join(d, "mapa.json"), encoding="utf-8"))
+    except Exception:
+        return jsonify(error="Primero calcula el mapa con los dos shaders.*"), 400
+    pm = os.path.join(d, "mod.bin")
+    fm.save(pm)
+    nm = safe_name(fm.filename)
+    try:
+        om = bc.open_bundle(pm, KEY, nm)
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude abrir el mod: " + _corto(e)), 400
+    if bc.es_tabla_shaders(om.env):
+        return jsonify(error="Eso es una tabla de shaders, no un mod. Sube el arma, ropa, "
+                             "pared o avatar al que quieres actualizarle los códigos."), 400
+    r = codigos.reescribir(om.env, mapa["filas"])
+    try:
+        out = bc.save_bundle(om.env)
+        out = bc.pad_to(out, os.path.getsize(pm))
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude escribir el archivo: " + _corto(e)), 400
+    rev = {}
+    try:
+        vt = os.path.join(d, "ver.bin")
+        open(vt, "wb").write(out)
+        rev = codigos.revisar(bc.open_bundle(vt, KEY, nm).env,
+                              bc.open_bundle(os.path.join(d, "nuevo.bin"), KEY).env)
+        os.remove(vt)
+    except Exception as e:  # noqa: BLE001
+        rev = {"error": _corto(e)}
+    open(os.path.join(d, "out.bin"), "wb").write(out)
+    open(os.path.join(d, "nombre.txt"), "w", encoding="utf-8").write(nm)
+    return jsonify(ok=True, cambios=r["tocados"], bytes=len(out), nombre=nm,
+                   materiales_sin_shader=r["materiales_sin_shader"],
+                   revision=rev, descarga=f"/api/codigos/out/{job}")
+
+
+@app.get("/api/codigos/out/<job>")
+def api_codigos_out(job):
+    d = job_dir(job)
+    p = os.path.join(d, "out.bin")
+    if not os.path.exists(p):
+        return jsonify(error="no existe"), 404
+    nombre = "actualizado_" + (read_name(d) or "bundle")
+    return download(open(p, "rb").read(), nombre)
 
 
 @app.get("/api/holo/out/<job>")
@@ -1792,12 +2011,40 @@ GUIA = [
         "Te devuelve el mismo archivo con su mismo nombre: colisionadores a false y fuera el",
         "script IceWall. Si quieres revisar antes sin tocar nada, usa 'Solo revisar'.",
     ]),
-    ("0b. Hologramas (arma / ropa / pared)", [
-        "Pestaña Hologramas: sube el bundle del arma, la ropa o la pared y pulsa 'Analizar materiales'.",
-        "Elige el efecto por su código (Holo arma, Holo tela, Pared transparente…) o pega otro código.",
-        "Filtra por nombre y marca los materiales. 'Solo los que usa un renderer' quita los de relleno.",
-        "Si quieres, marca 'Cambiar también el color' y elige la propiedad (_Color, _TintColor…).",
-        "Pulsa 'Aplicar y descargar': sale con el nombre original y comprobado al reabrir.",
+    ("0b. Hologramas (arma / ropa / pared) — paso a paso", [
+        "Por qué tus hologramas no se veían: los códigos de los tutoriales (8393175, -333333…) son",
+        "shaders GENÉRICOS. El de 'arma' es BRMobile/Special/PickupDiffuse, que es OPACO (Geometry+200):",
+        "cambia el shader pero el arma sigue opaca, así que en el juego no se nota nada.",
+        "El shader del efecto es BRMobile/ArtVFX/Hologram (tiene _TintColor, _RimColor, _ScanColor y",
+        "cola Transparent). Esa es la receta que ahora viene por defecto: 'Holo real (Hologram)'.",
+        "",
+        "1) Pestaña Hologramas. Arriba: el bundle del arma / ropa / pared (optionalab_weapon_…).",
+        "   OJO: el archivo 'shaders.*' NO va ahí. Ese es la tabla de shaders (si lo pones, te avisa).",
+        "2) Abajo, en la casilla del shaders.*: el de TU build. Está en",
+        "   .../contentcache/Optional/<android|ios>/gameassetbundles/shaders.*",
+        "   Con él, la web busca cada shader por NOMBRE y escribe el Path ID de tu versión.",
+        "3) 'Analizar materiales'. Verás cada material con su shader actual y una columna 'Dónde se ve'",
+        "   (el nombre del objeto del juego donde está: ST_Grenade, Model, etc.).",
+        "4) Receta: 'Holo real (Hologram)'. En 'Qué se va a escribir' ves el Path ID, la cola 3001 y",
+        "   los ajustes de mezcla antes de tocar nada.",
+        "5) Marca los materiales: filtra por nombre (ej. 3P_EW, cloth, skin) y dale a 'Marcar los",
+        "   filtrados'. 'Solo los que usa un renderer' quita materiales de relleno que no se ven.",
+        "6) Opcional: marca color y elige uno de la paleta de 36.",
+        "7) 'Aplicar y descargar'. Abajo te dice cuántos materiales quedaron con el shader nuevo y si",
+        "   ese Path ID existe en el shaders.* que subiste.",
+        "",
+        "Si aun así no se ve: prueba la receta 'Holo cristal (Glass)'; y confirma que metiste el archivo",
+        "con su nombre exacto. El juego lo pruebas tú con cuenta secundaria.",
+    ]),
+    ("0c. Se actualizó el juego y mis mods dejaron de verse", [
+        "Causa: el mod no lleva el shader dentro, lleva su Path ID. Al actualizar, esos números cambian.",
+        "Pestaña 'Códigos / tras update'.",
+        "1) Sube el shaders.* de la versión VIEJA (la que usabas) y el de la NUEVA (el original nuevo).",
+        "2) 'Comparar los dos': te da la tabla nombre → Path ID viejo → Path ID nuevo (.txt y .json).",
+        "3) Opcional: sube tu mod y pulsa 'Actualizar el mod y descargar': reescribe sus materiales con",
+        "   los Path ID nuevos. Te avisa de los materiales cuyo shader ya no existe en la versión nueva",
+        "   (esos no se pueden arreglar solos: hay que cambiar de efecto).",
+        "Con esto, en cuanto salga la actualización, actualizas primero y los mods siguen vivos.",
     ]),
     ("1. Saca los archivos del juego", [
         "Instala ZArchiver (o MT Manager) en el móvil.",
@@ -2037,6 +2284,7 @@ td.val input{width:120px;padding:3px;font-size:12px}
   <span class="tabsep"></span>
   <button data-t="holo">Hologramas</button>
   <button data-t="colores">Colores / efectos</button>
+  <button data-t="cod">Códigos / tras update</button>
   <span class="tabsep"></span>
   <button data-t="edit">Editar valores</button>
   <button data-t="key">Clave</button>
@@ -2081,6 +2329,35 @@ td.val input{width:120px;padding:3px;font-size:12px}
     <p class="hint">Antes de entregarte el archivo se vuelve a abrir tal cual, sin reparar nada, y se
     cuentan los colisionadores que quedan encendidos. Si no abre, no te lo da.</p>
   </details>
+</section>
+
+<section id="s-cod">
+  <h2>Códigos de shaders · cuando el juego se actualiza</h2>
+  <div class="que">
+    <div><b>Qué hace</b><span>Saca la lista de <b>nombre → Path ID viejo → Path ID nuevo</b> entre dos
+      versiones de la tabla de shaders, y si quieres se los escribe a tu mod para que siga funcionando.</span></div>
+    <div><b>Qué necesitas</b><span>Los <b>dos <code>shaders.*</code> del juego original</b>: el de la
+      versión vieja y el de la nueva. Nada de mods.</span></div>
+    <div><b>Qué sale</b><span>La tabla en .txt/.json, y el mod ya actualizado con su nombre original.</span></div>
+  </div>
+  <p class="hint">Para qué sirve: un mod no lleva el shader dentro, lleva su <b>Path ID</b>. Cuando el
+  juego se actualiza esos números cambian y el mod deja de verse. Aquí se traducen por <b>nombre</b>
+  (el nombre del shader no cambia) y se reescriben en el mod.</p>
+
+  <label>1 · <code>shaders.*</code> de la versión VIEJA</label>
+  <input type="file" id="cod-viejo">
+  <label>2 · <code>shaders.*</code> de la versión NUEVA (original, sin mods)</label>
+  <input type="file" id="cod-nuevo">
+  <button class="act" id="cod-map">Comparar los dos y sacar los códigos</button>
+  <div id="cod-out"></div>
+
+  <div id="cod-work" style="display:none">
+    <h2>3 · Aplicar los códigos nuevos a un mod (opcional)</h2>
+    <label>Mod a actualizar (arma, ropa, pared o avatar)</label>
+    <input type="file" id="cod-mod">
+    <button class="act" id="cod-go">Actualizar el mod y descargar</button>
+    <div id="cod-res"></div>
+  </div>
 </section>
 
 <!-- ESCANEAR -->
@@ -2323,22 +2600,29 @@ td.val input{width:120px;padding:3px;font-size:12px}
 <section id="s-holo">
   <h2>Hologramas (arma, ropa y pared)</h2>
   <div class="que">
-    <div><b>Qué hace</b><span>Le cambia el <b>shader</b> a los materiales que elijas (y el color, si
-      quieres). Los códigos de holograma son Path ID de shaders del juego.</span></div>
-    <div><b>Qué necesitas</b><span>El bundle del arma (<code>optionalab_weapon_…</code>), de la ropa
-      o de la pared.</span></div>
-    <div><b>Qué sale</b><span>El mismo archivo con el shader puesto, con su nombre original.</span></div>
+    <div><b>Qué hace</b><span>Le pone al material el <b>shader de holograma</b> del juego y el
+      color que elijas. No reempaqueta nada raro: cambia el Path ID del shader y sus propiedades.</span></div>
+    <div><b>Qué necesitas</b><span>Arriba el <b>bundle del arma / ropa / pared</b>
+      (<code>optionalab_weapon_…</code>, <code>optionalab_avatar_…</code>). Abajo, recomendado:
+      el <code>shaders.*</code> de tu build.</span></div>
+    <div><b>Qué sale</b><span>El mismo archivo con el mismo nombre, listo para el juego.</span></div>
   </div>
 
-  <label>Bundle (arma, ropa o pared)</label>
+  <div class="box" style="margin-bottom:10px">
+    <b>El error más común:</b> subir aquí el <code>shaders.*</code>. Ese archivo es la
+    <b>tabla de shaders</b>, no el arma: si lo pones arriba, no hay nada que pintar (la web te lo dirá).
+    El <code>shaders.*</code> va en la casilla de abajo.
+  </div>
+
+  <label>1 · Bundle (arma, ropa o pared)</label>
   <input type="file" id="ho-file">
 
-  <details style="margin-top:12px">
-    <summary>¿Lo quieres para iOS? Sube también el <code>shaders.*</code> de tu build</summary>
-    <p class="hint">En Android los códigos (8393175, 6276975…) son Path ID de shaders. En iOS
-    esos números pueden ser otros: con este archivo los busco <b>por nombre</b>
-    (BRMobile/Avatar/Glass, BRMobile/Avatar/Cloth…) y el mismo código vale igual en las dos
-    plataformas. Sácalo de tu propia build: <code>.../gameassetbundles/shaders.*</code>.</p>
+  <details style="margin-top:12px" open>
+    <summary>2 · <code>shaders.*</code> de tu build (muy recomendable)</summary>
+    <p class="hint">Con este archivo la web busca cada shader <b>por nombre</b> y escribe el
+    Path ID real de <b>tu</b> versión. Sin él usa los números de la tabla de siempre, que pueden
+    no coincidir con tu build y entonces el efecto no se ve. Está en
+    <code>.../contentcache/Optional/&lt;android|ios&gt;/gameassetbundles/shaders.*</code>.</p>
     <input type="file" id="ho-shaders">
     <p class="hint" id="ho-shaders-info"></p>
   </details>
@@ -2347,16 +2631,24 @@ td.val input{width:120px;padding:3px;font-size:12px}
   <div id="ho-out"></div>
 
   <div id="ho-work" style="display:none">
-    <h2>Paso 2 · Efecto</h2>
-    <label>Código / efecto</label>
+    <h2>3 · Efecto</h2>
+    <label>Receta</label>
     <select id="ho-codigo"></select>
-    <label>…o pega otro código (se acepta recortado: 8393175)</label>
-    <input id="ho-custom" placeholder="Path ID del shader">
     <p class="hint" id="ho-codinfo"></p>
+    <details style="margin-top:8px">
+      <summary>Qué se va a escribir en el material</summary>
+      <div id="ho-detalle" class="hint"></div>
+    </details>
+    <details style="margin-top:8px">
+      <summary>Soy avanzado: pegar un Path ID a mano</summary>
+      <input id="ho-custom" placeholder="Path ID del shader (ej. -8478029966577821520)">
+      <p class="hint">Si escribes uno aquí, manda sobre la receta. Solo funciona si ese shader
+      existe en el <code>shaders.*</code> de tu juego.</p>
+    </details>
 
-    <h2>Paso 3 · Materiales</h2>
+    <h2>4 · Materiales</h2>
     <label>Filtrar por nombre</label>
-    <input id="ho-filtro" placeholder="ej.: arma, cloth, skin, pared, 3P_EW…">
+    <input id="ho-filtro" placeholder="ej.: 3P_EW, cloth, skin, IceWall…">
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
       <button class="gh" style="margin:0" onclick="hoMarcar(1)">Marcar los filtrados</button>
       <button class="gh" style="margin:0" onclick="hoMarcar(0)">Desmarcar todos</button>
@@ -2365,18 +2657,16 @@ td.val input{width:120px;padding:3px;font-size:12px}
     <div class="mats" id="ho-tabla"></div>
     <p class="hint" id="ho-cuenta"></p>
 
-    <h2>Paso 4 · Color (opcional)</h2>
+    <h2>5 · Color (opcional)</h2>
     <label style="text-transform:none;font-weight:400"><input type="checkbox" id="ho-color">
-      Cambiar también el color del material</label>
+      Cambiar el color del holograma</label>
     <div id="ho-colorbox" style="display:none;margin-top:8px">
-      <label>Propiedad de color</label>
-      <select id="ho-prop"></select>
       <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;margin-top:8px">
         <div><label>Color</label><input type="color" id="ho-hex" value="#00e5ff" style="width:70px;padding:2px"></div>
         <div><label>Alfa (transparencia)</label><input type="number" id="ho-alfa" min="0" max="1"
           step="0.05" value="1" style="width:90px"></div>
       </div>
-      <p class="hint">Paleta rápida (la que me pasaste):</p>
+      <p class="hint">Paleta rápida:</p>
       <div id="ho-paleta"></div>
     </div>
 
@@ -2551,6 +2841,31 @@ $('#cmp-go').onclick = async ()=>{
     if(j.error){ $('#cmp-out').innerHTML=`<pre class="bad">${esc(j.error)}</pre>`; $('#cmp-rep').style.display='none'; return; }
     lastCmp=j;
     edSetReglas(j);
+
+    // Dos tablas de shaders: se enseña la lista (nombre → Path ID viejo → nuevo),
+    // no los "campos distintos" (ahí no hay campos que comparar).
+    if(j.tipo === 'tabla_shaders'){
+      const s2=j.a&&j.b ? {a:j.a,b:j.b} : null;
+      let h = `<pre class="ok">${s2? `${esc(j.a.nombre)} · ${j.a.shaders} shaders\nvs\n${esc(j.b.nombre)} · ${j.b.shaders} shaders`:''}</pre>`;
+      h += '<div class="box"><b>Qué es esto:</b><ul style="margin:8px 0 0 18px">';
+      (j.resumen_mod||[]).forEach(x=>{ h += `<li>${esc(x)}</li>`; });
+      h += '</ul></div>';
+      h += `<button class="gh" onclick="dl('${j.id}','shaders.txt')">⬇ lista .txt</button>`;
+      h += `<button class="gh" onclick="dl('${j.id}','shaders.json')">⬇ lista .json</button>`;
+      h += `<div class="mats" style="max-height:420px;overflow:auto;margin-top:10px"><table>
+        <thead><tr><th>Shader</th><th>Path ID original</th><th>Path ID modificado</th><th>Estado</th></tr></thead><tbody>`;
+      const filas = (j.tabla||[]).filter(f=>f.estado!=='igual');
+      const lista = filas.length? filas : (j.tabla||[]);
+      lista.forEach(f=>{
+        h += `<tr><td>${esc(f.shader)}</td><td class="hint">${esc(f.original||'—')}</td>` +
+             `<td class="hint">${esc(f.modificado||'—')}</td><td>${esc(f.estado)}</td></tr>`;
+      });
+      if(!filas.length) h += '<tr><td colspan="4" class="hint">Todas las dos tablas son iguales.</td></tr>';
+      h += '</tbody></table></div>';
+      $('#cmp-out').innerHTML = h;
+      $('#cmp-rep').style.display='none';
+      return;
+    }
     let h = `<div class="kv">
       ${fmt('Campos distintos', j.cambios.length)}
       ${fmt('Objetos tocados', j.objetos_cambiados.length)}
@@ -3567,7 +3882,7 @@ $('#pr-go').onclick = async ()=>{
 };
 
 // ============================ HOLOGRAMAS ============================
-const HO = {id:'', mats:[], props:[], nombre:'', sel:new Set(), cods:[]};
+const HO = {id:'', mats:[], props:[], nombre:'', sel:new Set(), recetas:[], shaders:false};
 const PALETA = [
   ['#D91A1A','Rojo intenso'],['#FF4040','Rojo neón'],['#B3004D','Rojo carmesí'],['#E65926','Rojo fuego'],
   ['#004D99','Azul profundo'],['#008CE6','Azul cielo'],['#00B3FF','Azul eléctrico'],['#2673D9','Azul brillante'],
@@ -3592,8 +3907,19 @@ $('#ho-color').onchange = ()=>{ $('#ho-colorbox').style.display = $('#ho-color')
 
 $('#ho-codigo').onchange = ()=>{
   const o = $('#ho-codigo').selectedOptions[0];
-  $('#ho-codinfo').textContent = o ? (o.dataset.para||'') + ' · Path ID ' + (o.dataset.pid||'') : '';
-  if(o) $('#ho-custom').value = '';
+  if(!o) return;
+  const r = HO.recetas.find(x=>x.id===o.value) || {};
+  let txt = (r.para||'');
+  $('#ho-codinfo').textContent = txt;
+  let det = `<div><b>Shader:</b> <code>${esc(r.shader||'')}</code></div>`;
+  det += `<div><b>Path ID que se va a escribir:</b> <code>${esc(r.pid_local||r.codigo||'')}</code>` +
+         (HO.shaders ? (r.en_tu_build ? ' <span class="ok">(existe en tu shaders.*)</span>'
+                                      : ' <span class="bad">(no está en tu shaders.*)</span>') : '') + '</div>';
+  if(r.queue) det += `<div><b>Cola de dibujo:</b> ${r.queue} (transparente)</div>`;
+  const fl = Object.entries(r.blend||{});
+  if(fl.length) det += `<div><b>Mezcla / ajustes:</b> ` + fl.map(([k,v])=>`<code>${esc(k)}=${v}</code>`).join(' ') + '</div>';
+  det += `<div><b>Color:</b> se escribe en las propiedades de color de la receta (si el shader las tiene).</div>`;
+  $('#ho-detalle').innerHTML = det;
 };
 
 $('#ho-custom').addEventListener('input', ()=>{
@@ -3621,9 +3947,9 @@ $('#ho-scan').onclick = async ()=>{
     const r = await fetch('/api/holo/scan',{method:'POST',body:hdrsForm(fd),headers:headers()});
     const j = await leerJson(r);
     if(j.error){ $('#ho-out').innerHTML = `<pre class="bad">${esc(j.error)}</pre>`; return; }
-    HO.id = j.id; HO.mats = j.materiales; HO.props = j.propiedades_color; HO.nombre = j.nombre;
-    HO.sel = new Set(); HO.cods = (j.catalogo||[]).map(c=>c.codigo);
-    HO.catalogo = j.catalogo || [];
+    HO.id = j.id; HO.mats = j.materiales; HO.props = j.propiedades_color;
+    HO.nombre = j.nombre; HO.sel = new Set();
+    HO.recetas = j.recetas || []; HO.shaders = !!j.resuelto_por_nombre;
     if($('#ho-shaders-info')){
       if(j.resuelto_por_nombre){
         $('#ho-shaders-info').innerHTML = '<b>Shaders de tu build leídos.</b> Los códigos se ' +
@@ -3636,31 +3962,33 @@ $('#ho-scan').onclick = async ()=>{
     }
 
     let sel = '';
-    const grupos = [['arma','Armas y coches'],['ropa','Ropa y cuerpo'],['pared','Paredes']];
+    const grupos = [['holo','Hologramas de verdad'],['pared','Paredes'],
+                    ['otro','Otros efectos'],['legacy','Códigos viejos (no hacen holo)']];
     grupos.forEach(([g,tit])=>{
-      const cs = (j.catalogo||[]).filter(c=>c.grupo===g);
+      const cs = (HO.recetas||[]).filter(c=>c.grupo===g);
       if(!cs.length) return;
       sel += `<optgroup label="${tit}">`;
       cs.forEach(c=>{
-        sel += `<option value="${c.codigo}" data-pid="${c.pid_local||c.pid}" data-pid-and="${c.pid}" data-para="${esc(c.para||'')}">` +
-               `${esc(c.etiqueta)} · ${c.codigo}</option>`;
+        const aviso = HO.shaders ? (c.en_tu_build ? '' : ' — no está en tu build') : '';
+        sel += `<option value="${c.id}">${esc(c.etiqueta)}${aviso}</option>`;
       });
       sel += '</optgroup>';
     });
     $('#ho-codigo').innerHTML = sel;
     $('#ho-codigo').onchange();
 
-    const opciones = HO.props.map(([k,n])=>`<option value="${esc(k)}">${esc(k)} (${n})</option>`).join('');
-    $('#ho-prop').innerHTML = opciones;
-    const pref = HO.props.find(([k])=>k==='_Color') || HO.props.find(([k])=>k==='_TintColor') || HO.props[0];
-    if(pref) $('#ho-prop').value = pref[0];
 
     hoTabla();
     $('#ho-work').style.display = '';
     $('#ho-out').innerHTML = `<pre class="ok">${esc(j.nombre)}: ${j.materiales.length} materiales · ` +
       `${Math.round(j.peso/1024)} KB · ${j.objetos} objetos</pre>` +
-      `<p class="hint">Abajo eliges el efecto y marcas los materiales. Si no sabes cuáles, filtra por ` +
-      `el nombre (ej. <code>3P_EW</code>, <code>cloth</code>, <code>glass</code>) y marca los filtrados.</p>`;
+      (j.resuelto_por_nombre
+        ? `<p class="hint">Shaders de tu build leídos: <b>${j.total_shaders}</b>. Las recetas se traducen ` +
+          `por nombre, así que el Path ID es el de tu versión.</p>`
+        : `<p class="hint"><b>Sin el <code>shaders.*</code></b> se usan los Path ID de la tabla de siempre: ` +
+          `si el efecto no se ve, es lo primero que hay que subir.</p>`) +
+      `<p class="hint">Abajo eliges la receta y marcas los materiales. La columna <b>Dónde se ve</b> ` +
+      `te dice en qué objeto del juego está cada material.</p>`;
   }catch(e){ $('#ho-out').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
 };
@@ -3672,7 +4000,7 @@ function hoVisibles(){
 }
 function hoTabla(){
   const lista = hoVisibles();
-  let h = '<table><thead><tr><th></th><th>Material</th><th>Shader actual</th><th>Usado por</th>' +
+  let h = '<table><thead><tr><th></th><th>Material</th><th>Shader actual</th><th>Dónde se ve</th>' +
           '<th>Path ID</th></tr></thead><tbody>';
   lista.forEach(m=>{
     const holo = m.holo ? ` <span class="pill holo">${esc(m.holo)}</span>` : '';
@@ -3680,7 +4008,7 @@ function hoTabla(){
     h += `<tr><td><input type="checkbox" class="ho-chk" value="${m.pid}"${on}></td>
       <td>${esc(m.nombre)}${holo}</td>
       <td>${esc(m.shader_nombre||'(interno)')}<div class="hint">${m.shader_pid}${m.shader_file?' · file '+m.shader_file:''}</div></td>
-      <td>${m.usado_por||'—'}</td><td class="hint">${m.pid}</td></tr>`;
+      <td>${(m.donde&&m.donde.length)? esc(m.donde.join(', ')) : (m.usado_por? m.usado_por+' renderer(s)' : '—')}</td><td class="hint">${m.pid}</td></tr>`;
   });
   if(!lista.length) h += '<tr><td colspan="5" class="hint">Ningún material coincide con el filtro.</td></tr>';
   h += '</tbody></table>';
@@ -3710,7 +4038,8 @@ $('#ho-go').onclick = async ()=>{
   const pids = [...HO.sel];
   if(!pids.length) return alert('Marca al menos un material');
   const custom = ($('#ho-custom').value||'').trim();
-  const codigo = custom || $('#ho-codigo').value;
+  const receta = custom ? '' : $('#ho-codigo').value;
+  const codigo = custom || '';
   let color = '';
   if($('#ho-color').checked){
     const alfa = Math.max(0, Math.min(1, parseFloat($('#ho-alfa').value||'1')));
@@ -3721,8 +4050,9 @@ $('#ho-go').onclick = async ()=>{
   const fd = new FormData();
   fd.append('id', HO.id);
   fd.append('pids', JSON.stringify(pids));
-  fd.append('codigo', codigo);
-  if(color){ fd.append('color', color); fd.append('prop', $('#ho-prop').value); }
+  if(codigo) fd.append('codigo', codigo);
+  if(receta) fd.append('receta', receta);
+  if(color){ fd.append('color', color); }
   try{
     const r = await fetch('/api/holo/apply',{method:'POST',body:hdrsForm(fd),headers:headers()});
     const j = await leerJson(r);
@@ -3733,18 +4063,92 @@ $('#ho-go').onclick = async ()=>{
     const v = j.verificacion||{};
     let h = `<pre class="ok">Listo: ${esc(o.name)} (${o.size} bytes)\n` +
       `materiales cambiados: ${j.cambios}${j.fallidos? ' · con fallo: '+j.fallidos : ''}\n` +
-      `comprobado al reabrir: ${v.con_shader||0}/${v.materiales||0} con el shader nuevo` +
-      (color ? ` · color puesto en ${v.color_aplicado||0}` : '') + '</pre>';
-    if(color && v.color_aplicado===0){
-      h += `<p class="hint">El color no se pudo poner: ese material no tiene la propiedad ` +
-           `<code>${esc($('#ho-prop').value)}</code>. Prueba con otra de la lista.</p>`;
+      `comprobado al reabrir: ${v.con_shader||0}/${v.materiales||0} con el shader nuevo\n` +
+      `shader escrito: ${esc(j.shader||'')}` +
+      (v.en_tu_build===false ? '  (OJO: ese Path ID no está en el shaders.* que subiste)' : '') +
+      (color ? `\ncolor puesto en ${v.color_aplicado||0} material(es)` : '') + '</pre>';
+    if(j.props && j.props.length){
+      h += `<p class="hint">Propiedades escritas: ` + j.props.map(p=>`<code>${esc(p)}</code>`).join(' ') + `</p>`;
     }
+    if(color && v.color_aplicado===0){
+      h += `<p class="hint">El color no se pudo comprobar: ese material no declara las propiedades ` +
+           `de color de la receta.</p>`;
+    }
+    h += `<p class="hint">Si el efecto no se ve en el juego: 1) mete el archivo con su nombre exacto, ` +
+         `2) prueba la receta <b>Holo cristal</b>, 3) mándame el .zip y lo miro con tus archivos.</p>`;
     h += '<p class="hint">El archivo sale con el nombre original: reemplaza el del juego y ten copia ' +
          'del original. Si el efecto no se ve, prueba otro código (A/B).</p>';
     $('#ho-res').innerHTML = h;
   }catch(e){ $('#ho-res').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
   finally{ busy(btn,false); }
 };
+
+// ============================ CÓDIGOS / TRAS UPDATE ============================
+const COD = {id:'', filas:[]};
+$('#cod-map').onclick = async ()=>{
+  const fv = $('#cod-viejo').files[0], fn = $('#cod-nuevo').files[0];
+  if(!fv || !fn) return alert('Faltan los dos shaders.* (el viejo y el nuevo)');
+  const btn = $('#cod-map'); busy(btn,true,'Comparando…');
+  const fd = new FormData(); fd.append('viejo', fv); fd.append('nuevo', fn);
+  try{
+    const r = await fetch('/api/codigos/map',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j = await leerJson(r);
+    if(j.error){ $('#cod-out').innerHTML = `<pre class="bad">${esc(j.error)}</pre>`; return; }
+    COD.id = j.id; COD.filas = j.filas;
+    const s2 = j.resumen||{};
+    let h = `<pre class="ok">${esc(j.viejo)} (${s2.shaders_viejos} shaders)\n` +
+      `vs ${esc(j.nuevo)} (${s2.shaders_nuevos} shaders)\n` +
+      `cambian de Path ID: ${s2.cambian} · iguales: ${s2.iguales} · ` +
+      `desaparecen: ${s2.borrados} · nuevos: ${s2.nuevos}</pre>`;
+    h += `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+      <a class="gh" style="margin:0" href="${j.descargas.txt}" target="_blank">⬇ mapa .txt</a>
+      <a class="gh" style="margin:0" href="${j.descargas.json}" target="_blank">⬇ mapa .json</a></div>`;
+    const cambian = j.filas.filter(f=>f.estado!=='igual').slice(0,60);
+    h += '<div class="mats" style="max-height:320px;overflow:auto;margin-top:10px"><table><thead><tr>' +
+         '<th>Shader</th><th>Path ID viejo</th><th>Path ID nuevo</th><th>Estado</th></tr></thead><tbody>';
+    (cambian.length?cambian:j.filas.slice(0,20)).forEach(f=>{
+      h += `<tr><td>${esc(f.shader)}${f.variante>1?` <span class="hint">#${f.variante}</span>`:''}</td>` +
+           `<td class="hint">${esc(f.viejo||'—')}</td><td class="hint">${esc(f.nuevo||'—')}</td>` +
+           `<td>${esc(f.estado)}</td></tr>`;
+    });
+    if(!cambian.length) h += '<tr><td colspan="4" class="hint">Todos los Path ID son iguales: ' +
+      'esta actualización no tocó los shaders.</td></tr>';
+    h += '</tbody></table></div>';
+    $('#cod-out').innerHTML = h;
+    $('#cod-work').style.display = '';
+  }catch(e){ $('#cod-out').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
+$('#cod-go').onclick = async ()=>{
+  if(!COD.id) return alert('Primero saca el mapa con los dos shaders.*');
+  const f = $('#cod-mod').files[0];
+  if(!f) return alert('Elige el mod a actualizar');
+  const btn = $('#cod-go'); busy(btn,true,'Actualizando…');
+  const fd = new FormData(); fd.append('id', COD.id); fd.append('mod', f);
+  try{
+    const r = await fetch('/api/codigos/apply',{method:'POST',body:hdrsForm(fd),headers:headers()});
+    const j = await leerJson(r);
+    if(j.error){ $('#cod-res').innerHTML = `<pre class="bad">${esc(j.error)}</pre>`; return; }
+    const dr = await fetch(j.descarga,{headers:headers()});
+    const o = await saveBlob(dr, j.nombre || 'mod.bundle');
+    const rv = j.revision||{};
+    let h = `<pre class="ok">Listo: ${esc(o.name)} (${o.size} bytes)\n` +
+      `materiales con código nuevo: ${j.cambios}\n` +
+      `materiales del mod: ${rv.materiales||0} · sin shader en la versión nueva: ${rv.sin_shader||0}</pre>`;
+    if(rv.sin_shader){
+      h += `<p class="hint">Estos materiales usan shaders que ya no existen en la versión nueva ` +
+           `(no se pueden arreglar solos): ` + (rv.ejemplos||[]).map(esc).join(', ') + `</p>`;
+    }
+    if(j.materiales_sin_shader && j.materiales_sin_shader.length){
+      h += `<p class="hint">Materiales que apuntaban a un shader borrado: ` +
+           j.materiales_sin_shader.map(x=>esc(x.material+' → '+x.shader)).join(' · ') + `</p>`;
+    }
+    $('#cod-res').innerHTML = h;
+  }catch(e){ $('#cod-res').innerHTML = '<pre class="bad">'+esc(e)+'</pre>'; }
+  finally{ busy(btn,false); }
+};
+
 
 </script></body></html>"""
 
