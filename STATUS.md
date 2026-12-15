@@ -1,6 +1,42 @@
 # Bundle Studio — estado
 
-Versión: **3.4 (2026-12-14)** — hologramas con el shader real, Comparar con tablas
+Versión: **4.0 (2026-12-16)** — ANGXL CREATOR: tamaño del archivo igualado al
+original, modo fácil de aimbots, holo por shader dump, actualizar mods entre
+temporadas y modo ExaGear.
+
+## 4.0 (2026-12-16)
+
+### El bug del peso (46.640 → 11.007)
+`tamano.py`. Los bundles del juego declaran el tamaño real del bundle y llevan
+ceros de relleno hasta igualar el del de fábrica. `tm.aplicar(out, entrada)` repone
+ese relleno y **no** toca el tamaño declarado (si se declara el total, el lector
+busca la tabla al final, cae en los ceros y falla). Enchufado en antena, colores,
+paredes, holo, códigos, editar valores, huesos y modo fácil; `bc.pad_to` también.
+
+### Modo fácil (`facil.py`) — pestaña nueva
+`analizar()` dice en palabras qué mod es (aimbot de qué zona, antena, huesos
+falsos) listando hueso + zona + escala + e33. `aplicar()` cambia escala, posición
+y e33 por zona (cabeza/cuello/pecho/mano) con verificación al reabrir.
+
+### Holo por shader dump (`dump_shader.py`) — pestaña nueva
+Edita el .txt del dump del Shader sin cambiar la estructura: `_MaskColor` con alfa
+0 (arma), `_DimColor` con alfa 0.55 (pared), `zTest` 97 / 4, `zWrite` 1 / 0, en
+todos los passes. Respeta CRLF y el número de decimales del original: con el mismo
+color el .txt sale idéntico byte a byte.
+
+### Actualizar mod (`portar.py`) — pestaña nueva
+Traslada los cambios de un mod de la temporada vieja al original de la nueva,
+emparejando por nombre (no por Path ID), respeta los objetos borrados y avisa de
+lo que ya no existe en la versión nueva.
+
+### Modo ExaGear (`exagear.py`) — pestaña nueva
+Quita la bandera 0x200, cuadra el tamaño declarado, recorta lo que sobra y
+reempaqueta (LZ4 / LZ4HC / LZMA / sin comprimir) con verificación al reabrir.
+
+### Nombre
+Bundle Studio → **ANGXL CREATOR** (título, cabecera, degradado violeta/cian).
+
+## 3.4 (2026-12-14) — hologramas con el shader real, Comparar con tablas
 de shaders y pestaña nueva «Códigos / tras update».
 
 ## 3.4 (2026-12-14)

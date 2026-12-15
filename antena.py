@@ -1179,7 +1179,7 @@ def _rehacer_hueso_mano(tt, is_male):
     return "%s → %s" % (HUESO_MANO["desde"], HUESO_MANO["nombre"])
 
 
-def aplicar(raw, valor=20.0, modo="antena", profundo=False, huesos=None):
+def aplicar(raw, valor=20.0, modo="antena", profundo=False, huesos=None, igualar=True):
     """Pone el valor de la antena.
 
     modo="antena"/"grande" → matriz 0 (cuerpo). El avatar se estira entero hacia
@@ -1381,7 +1381,12 @@ def aplicar(raw, valor=20.0, modo="antena", profundo=False, huesos=None):
             out = env.file.save(packer="original")
         except Exception:  # noqa: BLE001
             out = env.file.save()
-    out = _fix_size(bytes(out))
+    out = _fix_size(bc.strip_encrypt_flag(bytes(out))) if "bc" in globals() else _fix_size(bytes(out))
+    # mismo tamaño que el original: si traía relleno de ceros, se repone
+    import tamano as tm
+    out, nota = tm.aplicar(out, raw, igualar)
+    if nota:
+        resumen["tamano"] = nota
     return out, cambios, resumen
 
 

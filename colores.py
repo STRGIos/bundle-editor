@@ -229,7 +229,13 @@ def aplicar(raw, cambios, solo_color=True):
             out = env.file.save(packer="original")
         except Exception:  # noqa: BLE001
             out = env.file.save()
-    return an._fix_size(bytes(out)), log
+    out = an._fix_size(bytes(out))
+    # mismo tamaño que el original (si traía relleno de ceros)
+    import tamano as tm
+    out, nota = tm.aplicar(out, raw, True)
+    if nota:
+        log.append(nota)
+    return out, log
 
 
 def paleta(nombre):

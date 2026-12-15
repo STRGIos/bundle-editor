@@ -34,6 +34,10 @@ from flask import Flask, Response, jsonify, redirect, request, send_file
 from flask.json.provider import DefaultJSONProvider
 
 import bundlecore as bc
+import dump_shader
+import exagear
+import facil
+import portar
 import antena as an
 import colores as co
 import chequeo as ch
@@ -775,6 +779,7 @@ def api_check_apply():
         r = ch.reglas_pared(ob.env, colliders=True, icewall=(accion == "pared"),
                             extra=(extra and accion == "pared"))
         out = bc.save_bundle(ob.env)
+        out = bc.pad_to(out, os.path.getsize(pa))
     except Exception as e:  # noqa: BLE001
         return jsonify(error="No pude escribir el archivo: " + str(e)[:300]), 400
 
@@ -1314,6 +1319,10 @@ def api_patch():
     if ok == 0:
         return jsonify(error="Ninguna regla se pudo aplicar", log=log), 400
     out = bc.save_bundle(op.env, request.form.get("packer") or "original")
+    try:
+        out = bc.pad_to(out, os.path.getsize(p))
+    except Exception:  # noqa: BLE001
+        pass
     log.append(f"{ok} cambio(s) aplicados")
     return download(out, name, log)
 
@@ -1366,6 +1375,10 @@ def api_bones_set():
         return jsonify(error="No hay valores que cambiar"), 400
     ok, log = bc.apply_rules(op.env, rules)
     out = bc.save_bundle(op.env, "original")
+    try:
+        out = bc.pad_to(out, os.path.getsize(p))
+    except Exception:  # noqa: BLE001
+        pass
     log.append(f"{ok} hueso(s) cambiados")
     return download(out, name, log)
 
@@ -2215,6 +2228,186 @@ LINK_SALIR = ('<a href="/logout" style="float:right;font-size:12.5px;color:#8d95
               'padding:5px 10px">Salir 🔒</a>')
 
 
+# ---------------------------------------------------------------- modo fácil
+def _uno(nombre="file"):
+    f = request.files.get(nombre)
+    if not f or not f.filename:
+        return None, None, None
+    return f.read(), safe_name(f.filename), f
+
+
+@app.post("/api/facil/scan")
+def api_facil_scan():
+    """¿Qué mod es este y qué lleva dentro? (en palabras)"""
+    raw, nombre, f = _uno()
+    if not raw:
+        return jsonify(error="Sube el archivo (assetindexer, optionalab_avatar…)"), 400
+    try:
+        a = facil.analizar(raw)
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude abrirlo: " + _corto(e)), 400
+    return jsonify(ok=True, nombre=nombre, **a,
+                   zonas_ui=[{"id": k, "etiqueta": v["etiqueta"], "texto": v["texto"]}
+                             for k, v in facil.ZONAS.items()],
+                   explicacion=facil.EXPLICACION)
+
+
+@app.post("/api/facil/apply")
+def api_facil_apply():
+    raw, nombre, f = _uno()
+    if not raw:
+        return jsonify(error="Sube el archivo"), 400
+    try:
+        zona = (request.form.get("zona") or "cabeza").strip().lower()
+        escala = float((request.form.get("escala") or "1").replace(",", "."))
+        mover_x = float((request.form.get("mover_x") or "0").replace(",", "."))
+        mover_y = float((request.form.get("mover_y") or "0").replace(",", "."))
+        e33 = float((request.form.get("e33") or "0").replace(",", "."))
+        quitar = str(request.form.get("quitar") or "").lower() in ("1", "true", "on", "si", "sí")
+        igualar = str(request.form.get("igualar") or "1").lower() not in ("0", "false", "no", "off")
+        r = facil.aplicar(raw, zona, escala, mover_x, mover_y, e33, quitar, igualar)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude escribirlo: " + _corto(e)), 400
+    cab = {"X-Detalle": json.dumps({k: v for k, v in r.items() if k != "data"},
+                                   ensure_ascii=True)}
+    return download(r["data"], nombre, r["log"], cab)
+
+
+# ---------------------------------------------------------------- exagear
+@app.post("/api/exa/scan")
+def api_exa_scan():
+    raw, nombre, f = _uno()
+    if not raw:
+        return jsonify(error="Sube el bundle (shader, optional, assetindexer, cache_res…)"), 400
+    try:
+        a = exagear.analizar(raw)
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude leerlo: " + _corto(e)), 400
+    if not a.get("ok"):
+        return jsonify(error=a["problemas"][0] if a.get("problemas") else "no se pudo leer"), 400
+    return jsonify(nombre=nombre, leido=True, **a)
+
+
+@app.post("/api/exa/fix")
+def api_exa_fix():
+    raw, nombre, f = _uno()
+    if not raw:
+        return jsonify(error="Sube el bundle"), 400
+    def flag(k, defecto=True):
+        v = request.form.get(k)
+        if v is None:
+            return defecto
+        return str(v).lower() in ("1", "true", "on", "si", "sí")
+    packer = (request.form.get("packer") or "lz4").strip().lower()
+    if packer not in exagear.PACKERS:
+        packer = "lz4"
+    try:
+        r = exagear.arreglar(raw, cifrado=flag("cifrado"), tamano=flag("tamano"),
+                             recortar=flag("recortar"), packer=packer,
+                             igualar=flag("igualar", False))
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude arreglarlo: " + _corto(e)), 400
+    if not r["ok"]:
+        return jsonify(error="El resultado no se abre: " + (r.get("error") or "")), 400
+    cab = {"X-Detalle": json.dumps({k: v for k, v in r.items() if k != "data"},
+                                   ensure_ascii=True)}
+    return download(r["data"], nombre, r["log"], cab)
+
+
+# ---------------------------------------------------------------- shader dump
+@app.post("/api/dumpsh/scan")
+def api_dumpsh_scan():
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify(error="Sube el .txt del dump del Shader"), 400
+    texto = f.read().decode("utf-8", "replace")
+    try:
+        a = dump_shader.analizar(texto)
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude leer el dump: " + _corto(e)), 400
+    if a["lineas"] < 5 or not a["propiedades"]:
+        return jsonify(error="Eso no parece un dump de Shader. En el BundleExtractor: "
+                             "abre el Shader → Export Dump → y sube ese .txt"), 400
+    return jsonify(ok=True, nombre=safe_name(f.filename), **a,
+                   recetas=[{"id": r["id"], "etiqueta": r["etiqueta"], "para": r["para"],
+                             "prop": r["prop"], "alfa": r["alfa"], "ztest": r["ztest"],
+                             "origen": r["patch_origen"],
+                             "destino": r["patch_destino"]} for r in dump_shader.RECETAS])
+
+
+@app.post("/api/dumpsh/apply")
+def api_dumpsh_apply():
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify(error="Sube el .txt del dump"), 400
+    texto = f.read().decode("utf-8", "replace")
+    receta = (request.form.get("receta") or "").strip()
+    hexc = (request.form.get("color") or "").strip().lstrip("#")
+    rgba = None
+    if hexc:
+        try:
+            if len(hexc) == 6:
+                rgba = tuple(int(hexc[i:i + 2], 16) / 255 for i in (0, 2, 4))
+            else:
+                raise ValueError
+        except Exception:
+            return jsonify(error="El color tiene que ser de 6 dígitos (#RRGGBB)"), 400
+    forzar = str(request.form.get("forzar") or "1").lower() not in ("0", "false", "no", "off")
+    try:
+        r = dump_shader.aplicar(texto, receta, rgba, forzar)
+    except ValueError as e:
+        return jsonify(error=str(e)), 400
+    nombre = safe_name(f.filename).rsplit(".", 1)[0] + "-holo.txt"
+    datos = r["texto"].encode("utf-8")
+    cab = {"X-Detalle": json.dumps({"ok": r["ok"], "cambios": r["cambios"],
+                                    "fallos": r["fallos"], "notas": r["notas"],
+                                    "destino": r["receta"]["patch_destino"],
+                                    "origen": r["receta"]["patch_origen"]},
+                                   ensure_ascii=True)}
+    return download(datos, nombre, r["cambios"], cab)
+
+
+# ---------------------------------------------------------------- actualizar mod
+@app.post("/api/portar/scan")
+def api_portar_scan():
+    fm, fv, fn = (request.files.get("mod"), request.files.get("viejo"),
+                  request.files.get("nuevo"))
+    if not (fm and fv and fn):
+        return jsonify(error="Hacen falta tres archivos: tu mod, el original de la versión "
+                             "vieja y el original de la versión nueva"), 400
+    try:
+        a = portar.analizar(fm.read(), fv.read(), fn.read())
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude compararlos: " + _corto(e)), 400
+    return jsonify(ok=True, **a)
+
+
+@app.post("/api/portar/apply")
+def api_portar_apply():
+    fm, fv, fn = (request.files.get("mod"), request.files.get("viejo"),
+                  request.files.get("nuevo"))
+    if not (fm and fv and fn):
+        return jsonify(error="Hacen falta los tres archivos"), 400
+    nombre = safe_name(fm.filename)
+    igualar = str(request.form.get("igualar") or "1").lower() not in ("0", "false", "no", "off")
+    borrar = str(request.form.get("borrar") or "1").lower() not in ("0", "false", "no", "off")
+    try:
+        r = portar.portar(fm.read(), fv.read(), fn.read(), borrar_tambien=borrar,
+                          igualar=igualar)
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error="No pude escribirlo: " + _corto(e)), 400
+    if not r["ok"]:
+        return jsonify(error="El archivo final no vuelve a abrir: " + r.get("error", "")), 400
+    texto = portar.informe(r, nombre)
+    cab = {"X-Detalle": json.dumps({k: v for k, v in r.items() if k != "data"},
+                                   ensure_ascii=True),
+           "X-Informe": __import__("base64").b64encode(
+               texto[:40000].encode("utf-8")).decode("ascii")}
+    return download(r["data"], nombre, r["log"][:60], cab)
+
+
 @app.get("/")
 def home():
     return Response(PAGE.replace("<!--SALIR-->", LINK_SALIR if KEYS else ""), mimetype="text/html")
@@ -2228,12 +2421,14 @@ def favicon():
 PAGE = r"""<!doctype html>
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bundle Studio</title>
+<title>ANGXL CREATOR</title>
 <style>
 :root{--bg:#0f1115;--panel:#181b21;--line:#2a2f38;--tx:#e9ecf2;--mut:#8d95a4;--ac:#5cc8ff;--ok:#3ddc84;--bad:#ff6b6b}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.55 system-ui,-apple-system,sans-serif;padding:16px;max-width:860px;margin:auto}
-h1{font-size:21px;margin:6px 0 2px}
+h1{font-size:24px;margin:6px 0 2px;letter-spacing:.5px;font-weight:800}
+.brandx{background:linear-gradient(90deg,#a855f7,#22d3ee);-webkit-background-clip:text;background-clip:text;color:transparent}
+input[type=range]{width:100%}
 p.s{color:var(--mut);margin:0 0 14px;font-size:13px}
 .tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
 .tabs button{background:var(--panel);color:var(--mut);border:1px solid var(--line);padding:7px 12px;border-radius:9px;font-size:13px;cursor:pointer}
@@ -2267,10 +2462,11 @@ td.val input{width:120px;padding:3px;font-size:12px}
 .res{border:1px solid var(--line);border-radius:9px;padding:8px 10px;margin-top:8px;font-size:13px}
 </style></head><body>
 
-<!--SALIR--><h1>Bundle Studio</h1>
-<p class="s">Paredes traspasables · hologramas · antenas · huesos · traslados</p>
+<!--SALIR--><h1>ANGXL <span class="brandx">CREATOR</span></h1>
+<p class="s">bundles · hologramas · antenas · aimbots · traslados · ExaGear</p>
 
 <div class="tabs">
+  <button data-t="facil">Modo fácil</button>
   <button class="on" data-t="scan">Escanear</button>
   <button data-t="pared">Paredes traspasables</button>
   <button data-t="cmp">Comparar</button>
@@ -2283,8 +2479,12 @@ td.val input{width:120px;padding:3px;font-size:12px}
   <button data-t="antena">Avatares antena</button>
   <span class="tabsep"></span>
   <button data-t="holo">Hologramas</button>
+  <button data-t="dump">Holo shader (dump)</button>
   <button data-t="colores">Colores / efectos</button>
   <button data-t="cod">Códigos / tras update</button>
+  <span class="tabsep"></span>
+  <button data-t="port">Actualizar mod</button>
+  <button data-t="exa">ExaGear</button>
   <span class="tabsep"></span>
   <button data-t="edit">Editar valores</button>
   <button data-t="key">Clave</button>
@@ -2332,6 +2532,9 @@ td.val input{width:120px;padding:3px;font-size:12px}
 </section>
 
 <section id="s-cod">
+  <p class="hint" style="margin-top:0">Para actualizar un <b>mod entero</b> (aimbot, antena, pared,
+    ropa) a la temporada nueva, usa la pestaña <b>Actualizar mod</b>: ahí se trasladan los cambios
+    al original nuevo por nombre. Esta pestaña es solo para los <b>Path ID de shader</b>.</p>
   <h2>Códigos de shaders · cuando el juego se actualiza</h2>
   <div class="que">
     <div><b>Qué hace</b><span>Saca la lista de <b>nombre → Path ID viejo → Path ID nuevo</b> entre dos
@@ -2740,6 +2943,189 @@ td.val input{width:120px;padding:3px;font-size:12px}
 
 <!-- GUÍA -->
 <section id="s-help"><h2>Guía paso a paso</h2><div class="guia" id="guia"></div></section>
+
+<!-- MODO FÁCIL -->
+<section id="s-facil">
+  <h2>Modo fácil — ¿qué mod es y qué le quiero cambiar?</h2>
+  <div class="que">
+    <div><b>Paso 1</b><span>Sube el archivo y dale a <b>Analizar</b>: te dice en palabras si lleva
+      aimbot, de qué zona (cabeza / cuello / pecho), si lleva antena y qué huesos están tocados.</span></div>
+    <div><b>Paso 2</b><span>Elige la zona y la fuerza. No hace falta saberse los números: abajo tienes
+      qué hace cada cosa.</span></div>
+    <div><b>Paso 3</b><span><b>Aplicar y descargar</b>. El archivo sale con el mismo nombre y el mismo
+      peso que el original.</span></div>
+  </div>
+
+  <label>Archivo (assetindexer, optionalab_avatar, arma o pared)</label>
+  <input type="file" id="fa-file">
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="act" id="fa-scan">Analizar</button>
+  </div>
+  <div id="fa-out"></div>
+
+  <div id="fa-form" style="display:none;margin-top:6px">
+    <label>¿Qué quieres tocar?</label>
+    <select id="fa-zona">
+      <option value="cabeza">Cabeza (headshot)</option>
+      <option value="cuello">Cuello (el disimulado)</option>
+      <option value="pecho">Pecho / torso</option>
+      <option value="mano">Mano (donde engancha la antena)</option>
+    </select>
+
+    <label>Fuerza / tamaño de la zona (escala): <b id="fa-escala-v">1.00</b></label>
+    <input type="range" id="fa-escala" min="1" max="2.5" step="0.05" value="1">
+
+    <div style="display:flex;gap:10px;flex-wrap:wrap">
+      <div style="flex:1;min-width:120px">
+        <label>Mover en X (lado)</label>
+        <input type="number" id="fa-mx" step="0.01" value="0">
+      </div>
+      <div style="flex:1;min-width:120px">
+        <label>Mover en Y (arriba/abajo)</label>
+        <input type="number" id="fa-my" step="0.01" value="0">
+      </div>
+      <div style="flex:1;min-width:120px">
+        <label>e33 (antena; 20 = grande)</label>
+        <input type="number" id="fa-e33" step="1" value="0">
+      </div>
+    </div>
+
+    <label style="text-transform:none;font-weight:400"><input type="checkbox" id="fa-quitar">
+      Quitar la antena (deja esos huesos en 1)</label>
+    <label style="text-transform:none;font-weight:400"><input type="checkbox" id="fa-igualar" checked>
+      Dejar el archivo con el mismo peso que el original</label>
+
+    <button class="act" id="fa-go">Aplicar y descargar</button>
+    <div id="fa-res"></div>
+  </div>
+
+  <details style="margin-top:16px"><summary>Qué hace cada valor (en simple)</summary>
+    <p class="hint"><b>Escala</b> — agranda la caja del hueso. 1,5 = 50 % más de área donde el juego
+      cuenta el impacto. Arriba de 2,2 el personaje se ve deformado.</p>
+    <p class="hint"><b>Mover X / Y</b> — mueve el hueso. Y positivo y pequeño (0,02 – 0,08) sube la
+      cabeza: el autoapuntado del juego engancha más arriba. X mueve el punto de lado.</p>
+    <p class="hint"><b>e33</b> — es la antena. 1 = nada, 20 = antena grande, 3000 = hueso falso duro
+      (el que traen los packs de aspectos). No es hitbox: es el efecto que estira la malla.</p>
+    <p class="hint"><b>Zonas</b> — cabeza = rojos a la cabeza; cuello = el aimbot disimulado que sube
+      solo; pecho = cuenta como cuerpo (con franco y balas mágicas es donde más pega).</p>
+  </details>
+</section>
+
+<!-- HOLO POR SHADER (DUMP) -->
+<section id="s-dump">
+  <h2>Holo por shader (dump de texto) — arma y pared</h2>
+  <div class="que">
+    <div><b>Qué es</b><span>El método de las dumps: abres el <b>Shader</b> en el BundleExtractor,
+      sacas su dump (.txt), aquí se cambian los números y lo vuelves a importar en los patch id.</span></div>
+    <div><b>Arma</b><span>dump de <code>-627056</code> → importar en <code>-333333</code> (espalda) y
+      <code>3504935</code> (mano).</span></div>
+    <div><b>Pared</b><span>dump de <code>-5267951</code> → importar en <code>-5267951</code> y
+      <code>893500</code>.</span></div>
+  </div>
+
+  <label>Dump del Shader (.txt)</label>
+  <input type="file" id="ds-file">
+  <button class="act" id="ds-scan">Analizar el dump</button>
+  <div id="ds-out"></div>
+
+  <div id="ds-form" style="display:none;margin-top:6px">
+    <label>Qué vas a hacer</label>
+    <select id="ds-receta">
+      <option value="arma">Holo en arma (se ve a través de paredes)</option>
+      <option value="pared">Pared transparente / de color</option>
+    </select>
+    <label>Color (opcional)</label>
+    <input type="color" id="ds-color" value="#00e5ff">
+    <label style="text-transform:none;font-weight:400"><input type="checkbox" id="ds-forzar" checked>
+      Poner también zTest / zWrite (lo que hace que se vea a través)</label>
+    <button class="act" id="ds-go">Generar el .txt y descargar</button>
+    <div id="ds-res"></div>
+  </div>
+
+  <details style="margin-top:16px"><summary>Los valores que se escriben (y por qué)</summary>
+    <p class="hint"><b>Arma:</b> <code>_MaskColor = (r, g, b, 0.00)</code> — el último en 0 es lo que
+      deja que el color se vea. <code>zTest = 97</code> — atraviesa las paredes (por eso ves el arma
+      aunque estés detrás de un muro).</p>
+    <p class="hint"><b>Pared:</b> <code>_DimColor = (r, g, b, 0.55)</code> — 0,55 transparente,
+      1,00 opaca, 0,00 invisible. <code>zTest = 4</code>.</p>
+    <p class="hint"><b>Después, al guardar:</b> comprime con <b>«select file LZMA»</b> y
+      <b>«file table LZMA»</b>, y guarda igualando los bytes del bundle original del shader.
+      El .txt que sale de aquí tiene las mismas líneas que el original: no cambia la estructura,
+      solo los números, para que el importador no reviente.</p>
+  </details>
+</section>
+
+<!-- ACTUALIZAR MOD -->
+<section id="s-port">
+  <h2>Actualizar un mod a la versión nueva</h2>
+  <div class="que">
+    <div><b>Qué hace</b><span>Mira qué cambia tu mod respecto al original viejo y escribe esos mismos
+      valores en el original <b>nuevo</b>, emparejando por <b>nombre</b> (los Path ID cambian entre
+      temporadas; los nombres no).</span></div>
+    <div><b>Qué necesitas</b><span>Tres archivos: tu mod, el original de la temporada vieja y el
+      original de la nueva (el mismo tipo de archivo).</span></div>
+    <div><b>Qué sale</b><span>El bundle nuevo con el mod dentro, y una lista de lo que ya no se pudo
+      trasladar porque ese objeto desapareció del juego.</span></div>
+  </div>
+
+  <label>1 · Tu mod (aimbot, antena, pared, ropa…)</label>
+  <input type="file" id="po-mod">
+  <label>2 · Original de la versión VIEJA (limpio)</label>
+  <input type="file" id="po-viejo">
+  <label>3 · Original de la versión NUEVA (limpio)</label>
+  <input type="file" id="po-nuevo">
+  <label style="text-transform:none;font-weight:400"><input type="checkbox" id="po-borrar" checked>
+    Respetar los objetos que el mod quitaba (p. ej. el IceWall de las paredes)</label>
+  <label style="text-transform:none;font-weight:400"><input type="checkbox" id="po-igualar" checked>
+    Dejar el mismo peso que el original nuevo</label>
+
+  <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <button class="act" id="po-scan">Solo revisar</button>
+    <button class="gh" style="margin:12px 0 0" id="po-go">Actualizar y descargar</button>
+  </div>
+  <div id="po-out"></div>
+</section>
+
+<!-- EXAGEAR -->
+<section id="s-exa">
+  <h2>Modo ExaGear — que abra en el BundleExtractor de 32 bits</h2>
+  <div class="que">
+    <div><b>Qué hace</b><span>Quita la bandera de cifrado falsa (0x200), cuadra el tamaño de la
+      cabecera, recorta lo que sobra y puede reempaquetar en LZ4 normal, que es el que mejor acepta
+      el extractor de 32 bits.</span></div>
+    <div><b>Qué necesitas</b><span>El bundle tal cual lo tienes (shader, optional, assetindexer,
+      cache_res…).</span></div>
+    <div><b>Qué sale</b><span>El archivo con el mismo nombre, ya abrible. Antes de entregarlo se
+      vuelve a abrir y se comprueba que no quede bandera ni descuadre.</span></div>
+  </div>
+
+  <label>Bundle</label>
+  <input type="file" id="ex-file">
+  <button class="act" id="ex-scan">Ver qué le pasa</button>
+  <div id="ex-out"></div>
+
+  <div id="ex-form" style="display:none;margin-top:6px">
+    <label style="text-transform:none;font-weight:400"><input type="checkbox" id="ex-cifrado" checked>
+      Quitar la bandera de cifrado falsa (0x200)</label>
+    <label style="text-transform:none;font-weight:400"><input type="checkbox" id="ex-tamano" checked>
+      Cuadrar el tamaño declarado con el real</label>
+    <label style="text-transform:none;font-weight:400"><input type="checkbox" id="ex-recortar" checked>
+      Recortar los bytes de más del final</label>
+    <label>Compresión</label>
+    <select id="ex-packer">
+      <option value="original">No tocar la compresión (lo más seguro)</option>
+      <option value="lz4">LZ4 normal (el que mejor acepta ExaGear)</option>
+      <option value="none">Sin comprimir (el más compatible, pesa más)</option>
+      <option value="lz4hc">LZ4HC (más comprimido)</option>
+      <option value="lzma">LZMA (el que pide el flujo de shaders; el más pequeño)</option>
+      <option value="original">Como el original</option>
+    </select>
+    <label style="text-transform:none;font-weight:400"><input type="checkbox" id="ex-igualar">
+      Dejar el mismo peso que el original (relleno de ceros)</label>
+    <button class="act" id="ex-go">Arreglar y descargar</button>
+    <div id="ex-res"></div>
+  </div>
+</section>
 
 <script>
 const $ = s => document.querySelector(s);
@@ -4149,6 +4535,260 @@ $('#cod-go').onclick = async ()=>{
   finally{ busy(btn,false); }
 };
 
+
+// ============================ MODO FÁCIL ============================
+const FA = {zona:'cabeza'};
+$('#fa-escala').oninput = ()=>{ $('#fa-escala-v').textContent = (+$('#fa-escala').value).toFixed(2); };
+$('#fa-scan').onclick = async ()=>{
+  const f = $('#fa-file').files[0]; if(!f) return alert('Elige un archivo');
+  const btn=$('#fa-scan'); busy(btn,true,'Analizando…');
+  try{
+    const fd = hdrsForm(new FormData()); fd.append('file', f);
+    const r = await fetch('/api/facil/scan',{method:'POST',body:fd,headers:headers()});
+    const j = await r.json();
+    if(!r.ok || j.error){ $('#fa-out').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo')}</pre>`; return; }
+    let h = `<div class="res"><b>${esc(j.nombre)}</b> · ${j.bytes} bytes · ${esc(j.unity||'')}</div>`;
+    if(j.frases && j.frases.length){
+      h += '<ul class="guia">' + j.frases.map(x=>`<li>${esc(x)}</li>`).join('') + '</ul>';
+    }
+    if(j.tocados && j.tocados.length){
+      h += '<table><tr><th>Hueso</th><th>Zona</th><th>Escala</th><th>e33</th></tr>';
+      j.tocados.forEach(t=>{
+        h += `<tr><td>${esc(t.hueso||('matriz '+t.i))}</td><td>${esc(t.zona||'—')}</td>
+          <td>${(t.escala||[]).map(x=>x.toFixed(2)).join(' / ')}</td><td>${t.e33}</td></tr>`;
+      });
+      h += '</table>';
+    }
+    if(j.antenas && j.antenas.length){
+      h += '<p class="hint">Antenas / huesos falsos: ' +
+        j.antenas.map(a=>esc((a.hueso||('matriz '+a.i))+' e33='+a.e33)).join(' · ') + '</p>';
+    }
+    $('#fa-out').innerHTML = h;
+    $('#fa-form').style.display = j.es_avatar ? 'block' : 'none';
+    if(!j.es_avatar){
+      $('#fa-out').innerHTML += '<p class="hint">Este archivo no es un avatar: para armas o paredes ' +
+        'usa las pestañas de hologramas o paredes.</p>';
+    }
+  }catch(e){ $('#fa-out').innerHTML = `<pre class="bad">${esc(e)}</pre>`; }
+  finally{ busy(btn,false); }
+};
+
+$('#fa-go').onclick = async ()=>{
+  const f = $('#fa-file').files[0]; if(!f) return alert('Elige un archivo');
+  const btn=$('#fa-go'); busy(btn,true,'Aplicando…');
+  try{
+    const fd = hdrsForm(new FormData());
+    fd.append('file', f);
+    fd.append('zona', $('#fa-zona').value);
+    fd.append('escala', $('#fa-escala').value);
+    fd.append('mover_x', $('#fa-mx').value || '0');
+    fd.append('mover_y', $('#fa-my').value || '0');
+    fd.append('e33', $('#fa-e33').value || '0');
+    if($('#fa-quitar').checked) fd.append('quitar','1');
+    if($('#fa-igualar').checked) fd.append('igualar','1');
+    const r = await fetch('/api/facil/apply',{method:'POST',body:fd,headers:headers()});
+    const tipo = r.headers.get('Content-Type')||'';
+    if(!r.ok || tipo.includes('application/json')){
+      const j = await r.json().catch(()=>({}));
+      $('#fa-res').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo aplicar')}</pre>`;
+      return;
+    }
+    const det = JSON.parse(r.headers.get('X-Detalle')||'{}');
+    const o = await saveBlob(r, 'mod-listo.bundle');
+    let h = `<pre class="ok">Listo: ${esc(o.name)} · ${o.size} bytes (antes ${det.bytes_antes||0})</pre>`;
+    if(det.cambios && det.cambios.length){
+      h += '<table><tr><th>Hueso</th><th>Zona</th><th>Antes</th><th>Ahora</th></tr>';
+      det.cambios.forEach(c=>{
+        h += `<tr><td>${esc(c.hueso)}</td><td>${esc(c.zona||'')}</td>
+          <td>${(c.antes.escala||[]).map(x=>x.toFixed(2)).join('/')} · e33 ${c.antes.e33}</td>
+          <td>${(c.despues.escala||[]).map(x=>x.toFixed(2)).join('/')} · e33 ${c.despues.e33}</td></tr>`;
+      });
+      h += '</table>';
+    }
+    if(det.verificacion){
+      h += `<p class="hint">Comprobado al reabrir: ${det.verificacion.cumple?'<span class="ok">el cambio está dentro</span>':'<span class="bad">no lo veo al reabrir</span>'} ·
+        ${esc((det.verificacion.frases||[]).join(' '))}</p>`;
+    }
+    h += '<p class="hint">Renombra el archivo al nombre original antes de meterlo al juego.</p>';
+    $('#fa-res').innerHTML = h;
+  }catch(e){ $('#fa-res').innerHTML = `<pre class="bad">${esc(e)}</pre>`; }
+  finally{ busy(btn,false); }
+};
+
+// ============================ HOLO SHADER DUMP ============================
+$('#ds-scan').onclick = async ()=>{
+  const f = $('#ds-file').files[0]; if(!f) return alert('Elige el dump (.txt)');
+  const btn=$('#ds-scan'); busy(btn,true,'Leyendo…');
+  try{
+    const fd = hdrsForm(new FormData()); fd.append('file', f);
+    const r = await fetch('/api/dumpsh/scan',{method:'POST',body:fd,headers:headers()});
+    const j = await r.json();
+    if(!r.ok || j.error){ $('#ds-out').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo')}</pre>`; return; }
+    let h = `<div class="res"><b>${esc(j.nombre)}</b> · ${j.lineas} líneas ·
+      detectado: <b>${j.tipo === 'arma' ? 'dump de ARMA' : j.tipo === 'pared' ? 'dump de PARED' : 'no lo reconozco'}</b></div>`;
+    const props = j.propiedades.filter(p=>['_MaskColor','_DimColor','_MainColor'].includes(p.nombre));
+    if(props.length){
+      h += '<p class="hint">Colores que trae ahora: ' + props.map(p=>
+        `<code>${esc(p.nombre)}</code> (${[0,1,2,3].map(i=>(p.defs[i]!==undefined?p.defs[i]:'-')).join(', ')})`).join(' · ') + '</p>';
+    }
+    h += `<p class="hint">zTest = ${j.passes.zTest!==undefined?j.passes.zTest:'—'} ·
+      zWrite = ${j.passes.zWrite!==undefined?j.passes.zWrite:'—'}</p>`;
+    $('#ds-out').innerHTML = h;
+    $('#ds-form').style.display = 'block';
+    if(j.propuesta) $('#ds-receta').value = j.propuesta;
+  }catch(e){ $('#ds-out').innerHTML = `<pre class="bad">${esc(e)}</pre>`; }
+  finally{ busy(btn,false); }
+};
+
+$('#ds-go').onclick = async ()=>{
+  const f = $('#ds-file').files[0]; if(!f) return alert('Elige el dump (.txt)');
+  const btn=$('#ds-go'); busy(btn,true,'Generando…');
+  try{
+    const fd = hdrsForm(new FormData());
+    fd.append('file', f);
+    fd.append('receta', $('#ds-receta').value);
+    fd.append('color', $('#ds-color').value);
+    if($('#ds-forzar').checked) fd.append('forzar','1');
+    const r = await fetch('/api/dumpsh/apply',{method:'POST',body:fd,headers:headers()});
+    const tipo = r.headers.get('Content-Type')||'';
+    if(!r.ok || tipo.includes('application/json')){
+      const j = await r.json().catch(()=>({}));
+      $('#ds-res').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo')}</pre>`; return;
+    }
+    const det = JSON.parse(r.headers.get('X-Detalle')||'{}');
+    const o = await saveBlob(r, 'dump-holo.txt');
+    let h = `<pre class="ok">Listo: ${esc(o.name)} · ${o.size} bytes</pre>`;
+    h += '<ul class="guia">' + (det.cambios||[]).map(x=>`<li>${esc(x)}</li>`).join('') + '</ul>';
+    if(det.notas && det.notas.length) h += `<p class="bad">${esc(det.notas.join(' · '))}</p>`;
+    if(det.destino && det.destino.length){
+      h += '<p class="hint"><b>Ahora en el BundleExtractor:</b> Import Dump de este .txt en ' +
+        det.destino.map(x=>`<code>${esc(x)}</code>`).join(' y en ') +
+        '. Después: <b>select file LZMA</b> + <b>file table LZMA</b>, y guarda igualando los bytes ' +
+        'del bundle original del shader.</p>';
+    }
+    $('#ds-res').innerHTML = h;
+  }catch(e){ $('#ds-res').innerHTML = `<pre class="bad">${esc(e)}</pre>`; }
+  finally{ busy(btn,false); }
+};
+
+// ============================ ACTUALIZAR MOD ============================
+function poForm(){
+  const m=$('#po-mod').files[0], v=$('#po-viejo').files[0], n=$('#po-nuevo').files[0];
+  if(!m||!v||!n){ alert('Hacen falta los tres: tu mod, el original viejo y el original nuevo'); return null; }
+  const fd = hdrsForm(new FormData());
+  fd.append('mod', m); fd.append('viejo', v); fd.append('nuevo', n);
+  if($('#po-borrar').checked) fd.append('borrar','1');
+  if($('#po-igualar').checked) fd.append('igualar','1');
+  return fd;
+}
+$('#po-scan').onclick = async ()=>{
+  const fd = poForm(); if(!fd) return;
+  const btn=$('#po-scan'); busy(btn,true,'Comparando…');
+  try{
+    const r = await fetch('/api/portar/scan',{method:'POST',body:fd,headers:headers()});
+    const j = await r.json();
+    if(!r.ok || j.error){ $('#po-out').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo')}</pre>`; return; }
+    let h = `<div class="res">Cambios que lleva tu mod: <b>${j.reglas.length}</b> ·
+      se pueden trasladar: <b class="ok">${j.aplicables}</b> ·
+      se pierden: <b class="${j.perdidas?'bad':'ok'}">${j.perdidas}</b></div>`;
+    if(j.sin_objeto_en_nuevo && j.sin_objeto_en_nuevo.length){
+      h += '<p class="hint"><b>Objetos que ya no existen en la versión nueva</b> (esos cambios se pierden):</p><ul class="guia">' +
+        j.sin_objeto_en_nuevo.map(x=>`<li>${esc(x)}</li>`).join('') + '</ul>';
+    }
+    if(j.borrados && j.borrados.length){
+      h += '<p class="hint">Objetos que tu mod quitaba y se van a quitar también: ' +
+        j.borrados.map(b=>`<code>${esc(b.name)}</code>`).join(', ') + '</p>';
+    }
+    if(j.objetos_nuevos && j.objetos_nuevos.length){
+      h += `<p class="hint">Objetos nuevos de la temporada: ${j.objetos_nuevos.length} ` +
+        `(el mod no los toca): ${j.objetos_nuevos.slice(0,10).map(esc).join(', ')}…</p>`;
+    }
+    $('#po-out').innerHTML = h;
+  }catch(e){ $('#po-out').innerHTML = `<pre class="bad">${esc(e)}</pre>`; }
+  finally{ busy(btn,false); }
+};
+$('#po-go').onclick = async ()=>{
+  const fd = poForm(); if(!fd) return;
+  const btn=$('#po-go'); busy(btn,true,'Actualizando…');
+  try{
+    const r = await fetch('/api/portar/apply',{method:'POST',body:fd,headers:headers()});
+    const tipo = r.headers.get('Content-Type')||'';
+    if(!r.ok || tipo.includes('application/json')){
+      const j = await r.json().catch(()=>({}));
+      $('#po-out').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo')}</pre>`; return;
+    }
+    const det = JSON.parse(r.headers.get('X-Detalle')||'{}');
+    const o = await saveBlob(r, 'mod-actualizado.bundle');
+    let inf = '';
+    try{ inf = b64utf8(r.headers.get('X-Informe')||''); }catch(e){ inf=''; }
+    let h = `<pre class="ok">Listo: ${esc(o.name)} · ${o.size} bytes</pre>`;
+    h += `<div class="res">Reglas trasladadas: <b>${det.reglas_ok}/${det.reglas_total}</b> ·
+      borrados: ${det.borrados} · objetos finales: ${det.objetos_final}</div>`;
+    if(inf) h += `<details open><summary>Informe</summary><pre>${esc(inf)}</pre></details>`;
+    $('#po-out').innerHTML = h;
+  }catch(e){ $('#po-out').innerHTML = `<pre class="bad">${esc(e)}</pre>`; }
+  finally{ busy(btn,false); }
+};
+
+function b64utf8(s){
+  if(!s) return '';
+  const bin = atob(s); const b = new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++) b[i]=bin.charCodeAt(i);
+  try{ return new TextDecoder().decode(b); }catch(e){ return bin; }
+}
+
+// ============================ EXAGEAR ============================
+$('#ex-scan').onclick = async ()=>{
+  const f = $('#ex-file').files[0]; if(!f) return alert('Elige un bundle');
+  const btn=$('#ex-scan'); busy(btn,true,'Mirando…');
+  try{
+    const fd = hdrsForm(new FormData()); fd.append('file', f);
+    const r = await fetch('/api/exa/scan',{method:'POST',body:fd,headers:headers()});
+    const j = await r.json();
+    if(!r.ok || j.error){ $('#ex-out').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo')}</pre>`; return; }
+    let h = `<div class="res"><b>${esc(j.nombre)}</b> · ${j.bytes} bytes ·
+      flags 0x${(j.flags||0).toString(16).toUpperCase()} · ${esc(j.compresion||'')} ·
+      ${esc(j.unity||'')}</div>`;
+    h += '<p class="hint"><b>Qué le pasa:</b></p><ul class="guia">' +
+      (j.problemas||[]).map(x=>`<li>${esc(x)}</li>`).join('') + '</ul>';
+    if(j.notas && j.notas.length){
+      h += '<p class="hint">' + j.notas.map(x=>esc(x)).join(' ') + '</p>';
+    }
+    if(j.arreglos && j.arreglos.length){
+      h += '<p class="hint"><b>Qué se le puede hacer:</b></p><ul class="guia">' +
+        j.arreglos.map(x=>`<li>${esc(x)}</li>`).join('') + '</ul>';
+    }
+    $('#ex-out').innerHTML = h;
+    $('#ex-form').style.display = 'block';
+  }catch(e){ $('#ex-out').innerHTML = `<pre class="bad">${esc(e)}</pre>`; }
+  finally{ busy(btn,false); }
+};
+$('#ex-go').onclick = async ()=>{
+  const f = $('#ex-file').files[0]; if(!f) return alert('Elige un bundle');
+  const btn=$('#ex-go'); busy(btn,true,'Arreglando…');
+  try{
+    const fd = hdrsForm(new FormData());
+    fd.append('file', f);
+    fd.append('packer', $('#ex-packer').value);
+    ['cifrado','tamano','recortar','igualar'].forEach(k=>{
+      if($('#ex-'+k).checked) fd.append(k==='tamano'?'tamano':k,'1');
+    });
+    const r = await fetch('/api/exa/fix',{method:'POST',body:fd,headers:headers()});
+    const tipo = r.headers.get('Content-Type')||'';
+    if(!r.ok || tipo.includes('application/json')){
+      const j = await r.json().catch(()=>({}));
+      $('#ex-res').innerHTML = `<pre class="bad">${esc(j.error||'No se pudo')}</pre>`; return;
+    }
+    const det = JSON.parse(r.headers.get('X-Detalle')||'{}');
+    const o = await saveBlob(r, 'exagear-'+(f.name||'bundle'));
+    let h = `<pre class="ok">Listo: ${esc(o.name)} · ${o.size} bytes (antes ${det.bytes_antes||0})</pre>`;
+    h += '<ul class="guia">' + (det.log||[]).map(x=>`<li>${esc(x)}</li>`).join('') + '</ul>';
+    h += `<p class="hint">Ahora: ${esc(det.despues.compresion)} · flags 0x${(det.despues.flags||0).toString(16).toUpperCase()}` +
+      `${det.ok?' · <span class="ok">se vuelve a abrir</span>':''}</p>`;
+    $('#ex-res').innerHTML = h;
+  }catch(e){ $('#ex-res').innerHTML = `<pre class="bad">${esc(e)}</pre>`; }
+  finally{ busy(btn,false); }
+};
 
 </script></body></html>"""
 

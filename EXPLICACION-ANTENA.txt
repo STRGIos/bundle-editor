@@ -296,30 +296,3 @@ original sigue roto, la app no lo toca en disco.
 Los tres archivos de tus pruebas (antena grande iOS normal, avatar modificado normal iOS y el
 assetindexer de Android) ahora abren con 24 objetos y 86 matrices, y al aplicar e33 = 100 el
 resultado vuelve a abrir sin avisos y sin la bandera 0x200.
-
-
-6. MODO SEGURO (2026-12-10)
----------------------------
-El modo «Barrido» busca el patrón de matrices por todo el archivo: puede tocar animaciones y
-otras cosas que no son el avatar, y por eso canta más en el juego. El modo «Seguro» abre los
-objetos del avatar y cambia SOLO `meshData.bindPoses` de las mallas reales. Nada de barrido, ni
-colisionadores, ni animaciones, ni texturas:
-
-    e33 de cada matriz de bindPoses -> el valor que pongas (20 por defecto)
-
-Aplicado a un avatar viejo que trae 3000, el resultado baja a 20: el cambio es mínimo frente al
-original limpio. Comprobado sobre los 22 avatares de tu zip que sí llevan antena: los 22 se
-transforman y el archivo resultante vuelve a abrir con sus objetos intactos.
-
-Si un avatar no lleva bindPoses (va limpio, sin antena), el modo seguro lo dice claro en vez de
-inventarse un cambio. Para esos no hay nada que hacer: ya está limpio.
-
-Cómo se mide el riesgo en «Chequear»:
-  - e33 = 20..100  -> normal (lo que se usa hoy)
-  - e33 = 3000     -> antena antigua, es la que más se nota (y la que más problemas da)
-  - hueso bone_Head con escala 1.5..2 -> aimbot de cabeza
-  - bone_Spine con escala 10 -> antena de mano/cuerpo
-
-Ojo con los archivos del zip que vienen a 0 bytes (hash `2jmj7l5rSw0yVb~2FvlWAYkK~2FYBwk~3D`):
-son el hash del archivo vacío. No están rotos ni cifrados: vienen vacíos de origen, no hay nada
-dentro que modificar.

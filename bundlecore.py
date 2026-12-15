@@ -241,12 +241,21 @@ def diagnostico(raw: bytes) -> dict:
         return {"ok": False, "mensaje": "No empieza por 'UnityFS': no es un bundle UnityFS."}
     real, decl = len(raw), h["size"]
     sobran = max(0, real - decl)
+    relleno = bool(sobran) and not raw[decl:].strip(b"\x00")
     faltan = max(0, decl - real)
     avisos = []
     if sobran:
-        avisos.append(f"El archivo pesa {real} bytes pero su cabecera dice {decl}: "
-                      f"le sobran {sobran} bytes al final. Muchos programas (y ExaGear) "
-                      f"fallan con eso; con recortarlo basta.")
+        cola = raw[decl:]
+        if cola and not cola.strip(b"\x00"):
+            # relleno de ceros: así vienen los bundles del juego (se hace para que el
+            # archivo pese igual que el de fábrica). No es un problema.
+            avisos.append(f"El archivo lleva {sobran} bytes de relleno (ceros) al final: "
+                          f"es normal en estos bundles, se hace para que pese igual que el "
+                          f"original. El bundle de verdad ocupa {decl} bytes.")
+        else:
+            avisos.append(f"El archivo pesa {real} bytes pero su cabecera dice {decl}: "
+                          f"le sobran {sobran} bytes al final que no son ceros. Muchos "
+                          f"programas (y ExaGear) fallan con eso; con recortarlo basta.")
     if faltan:
         avisos.append(f"El archivo está cortado: pesa {real} y la cabecera dice {decl} "
                       f"(faltan {faltan} bytes).")
@@ -263,6 +272,7 @@ def diagnostico(raw: bytes) -> dict:
                       "lo abre así. El contenido está entero, dale a «Arreglar» y te lo "
                       "devuelve reempaquetado y usable.")
     return {"ok": True, "declarado": decl, "real": real, "sobran": sobran, "faltan": faltan,
+            "relleno_ceros": relleno,
             "flags": h["flags"], "bandera_cifrado": bool(h["flags"] & UNITYCN_FLAG),
             "avisos": avisos}
 
@@ -889,9 +899,26 @@ def force_header_from(out: bytes, target_buf: bytes):
 
 
 def pad_to(out: bytes, size: int) -> bytes:
+    """Rellena con ceros hasta `size` SIN tocar el tamaño declarado en la cabecera.
+
+    Es lo que hacen los bundles del juego: declaran lo que ocupa el bundle de
+    verdad (p. ej. 20172) y luego llevan ceros hasta igualar el del de fábrica
+    (46640). Si se declarara el total, el lector buscaría la tabla de bloques al
+    final y caería en los ceros → «no se descomprime».
+    """
     if len(out) >= size:
         return out
-    return fix_size(out + b"\x00" * (size - len(out)))
+    h = read_header(out)
+    declarado = len(out)
+    total = out + b"\x00" * (size - len(out))
+    if h:
+        h2 = dict(h)
+        h2["size"] = declarado
+        try:
+            total = set_size(total, h, declarado)
+        except Exception:  # noqa: BLE001
+            pass
+    return total
 
 
 def copy_index_from(env_src, env_tgt, log=None):

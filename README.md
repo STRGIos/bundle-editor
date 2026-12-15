@@ -185,3 +185,17 @@ render.yaml
 Herramienta de edición de archivos. Úsala con tus propios archivos, con cuenta secundaria y
 guardando copia del original. Nada de esto está pensado para servidores en línea ni para
 afectar a otras personas.
+
+
+## 4.0 — módulos nuevos (2026-12-16)
+
+| Archivo | Para qué |
+|---|---|
+| `tamano.py` | repone el relleno de ceros: el mod pesa igual que el original |
+| `facil.py` | «Modo fácil»: analiza el mod en palabras y cambia escala/posición/e33 por zona |
+| `dump_shader.py` | «Holo shader (dump)»: edita el .txt del Shader (arma y pared) |
+| `portar.py` | «Actualizar mod»: traslada un mod de la temporada vieja a la nueva |
+| `exagear.py` | «ExaGear»: bandera 0x200, tamaño descuadrado y reempaquetado |
+
+Ojo con el tamaño: los bundles del juego declaran un tamaño menor que el archivo y
+rellenan con ceros. Si se declara el total, el lector falla.
